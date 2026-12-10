@@ -297,6 +297,16 @@ class DispatcherReloadTests(PushDispatcherHarness):
         self.assertEqual((again["outcome"], again["changed"]), ("applied", ["max_jobs"]))
         self.assertEqual(self.reload(disp, max_jobs=5)["outcome"], "unchanged")
 
+    def test_reverting_the_file_after_a_failed_reload_restores_the_old_config(self) -> None:
+        disp, push, _ = self.reloading(self.two_repos([]))
+        self.caught_up(disp, push)
+        before = disp.cfg.max_jobs
+        with mock.patch.object(disp, "_stop_unconfigured", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.reload(disp, max_jobs=before + 3)["outcome"], "failed")
+        reverted = self.reload(disp)  # the file is back to what was applied whole
+        self.assertEqual((reverted["outcome"], reverted["changed"]), ("applied", ["max_jobs"]))
+        self.assertEqual((disp.cfg.max_jobs, disp.sched.cfg.max_jobs), (before, before))
+
     def test_a_repository_moved_to_another_target_does_not_keep_the_old_forwarder(self) -> None:
         disp, push, _ = self.reloading(self.two_repos([], [job_json(1, ["self-hosted", "linux-a64"])]))
         self.caught_up(disp, push)

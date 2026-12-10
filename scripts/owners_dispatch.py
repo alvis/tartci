@@ -2390,8 +2390,9 @@ class Dispatcher:
             if not self.config_path:
                 raise ConfigError("this dispatcher was started without a config path")
             new = self.load(self.config_path)
-            # against the last config applied whole, so a reload that failed part way is applied again
-            changed = config_changes(self._applied_cfg, new)
+            # Against the last config applied whole, so a reload that failed part way is applied again,
+            # and against the running one, so reverting the file after such a failure applies it too.
+            changed = config_changes(self._applied_cfg, new) or config_changes(self.cfg, new)
             fixed = [key for key in changed if key in RELOAD_RESTART_KEYS]
             if fixed:
                 raise ConfigError(f"{', '.join(fixed)} cannot change while the dispatcher runs; restart it "

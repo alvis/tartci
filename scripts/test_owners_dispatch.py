@@ -1316,6 +1316,20 @@ class AdoptionTests(SchedulerHarness):
         # max_jobs=2 is already full: nothing more starts, however much is queued.
         self.assertEqual(sched.plan([self.job(n, "linux-a64", f"o/other{n}") for n in range(1, 4)], self.now), [])
 
+    def test_adopted_children_keep_the_lease_share_they_started_with(self) -> None:
+        sched = self.sched(max_jobs=4)
+        shares: List[Any] = [2, None, 0, "2"]  # recorded; an older record without it; two invalid values
+        for n, share in enumerate(shares):
+            directory = self.make_orphan(f"tartci-owners-a11111{n}", 4242 + n, slot=n + 1)
+            if share is not None:
+                meta = Path(directory, od.CHILD_META)
+                meta.write_text(json.dumps(dict(json.loads(meta.read_text()), share_slots=share)))
+        sched.adopt(alive=lambda pid, started="": True)
+        self.assertEqual([sched.children[f"tartci-owners-a11111{n}"].share_slots for n in range(4)], [2, 0, 0, 0])
+        # started at max_jobs=2, the first holds 2 of today's 4 slots; the others count as one each
+        self.assertAlmostEqual(sched.load(), 2 + 1 + 1 + 1)
+        self.assertFalse(sched.has_room())
+
     def test_adopted_unassigned_child_covers_a_queued_job_and_slots_are_not_reused(self) -> None:
         sched = self.sched()
         self.make_orphan("tartci-owners-a111111", 4242, slot=1)
