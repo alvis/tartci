@@ -255,6 +255,11 @@ class Receiver:
         with self._lock:
             self._keys.add(key)
 
+    def forbid(self, key: str) -> None:
+        """Stop accepting `key`'s path (its target left the config): a late POST is refused."""
+        with self._lock:
+            self._keys.discard(key)
+
     def url(self, key: str) -> str:
         return f"http://127.0.0.1:{self.port}/f/{key}"
 
@@ -529,6 +534,9 @@ class Forwarder:
     down_logged_at: Optional[float] = None  # the last "target is down" log line
     not_up_since: Optional[float] = None  # when it was last seen not up (None while up)
     type_ok: bool = True  # org targets: the account type was read as Organization
+    # no longer in the config, kept running only while a child of a repository it covers runs: its
+    # events are that child's fork-head guard trigger (`Supervisor.retire` stops it after)
+    retiring: bool = False
     members: Dict[int, str] = dataclasses.field(default_factory=dict)  # other group pids -> start time
 
 
@@ -1029,6 +1037,71 @@ class Supervisor:
                 return fwd.target
         return None
 
+    def reconfigure(self, cfg: "od.Config", unverified: Iterable[str] = (), keep: Iterable[str] = ()) -> List[str]:
+        """Adopt a reloaded config without touching the forwarders it keeps: a target that left it is
+        stopped (GitHub removes its hook within seconds) and its receiver path refused, unless it
+        covers a repository in `keep` (one with live children): that one is kept, `retiring`, so
+        the fork-head guard still hears that repository's events, and `retire` stops it once those
+        children are gone. A new target is started by the next `poll` (an org whose type is in
+        `unverified` waits for its type to be read first, as at startup). A changed
+        `rotate_seconds` re-plans the up forwarders' next rotation. Returns the keys stopped."""
+        wanted = {target.key: target for target in targets_for(cfg)}
+        pending = {str(owner).lower() for owner in unverified}
+        busy = [str(repo) for repo in keep]
+        now = self.clock()
+        removed: List[str] = []
+        for key in [key for key in self.forwarders if key not in wanted]:
+            fwd = self.forwarders[key]
+            if any(fwd.target.covers(repo) for repo in busy):
+                if not fwd.retiring:
+                    od.log_line(f"push: {fwd.target.label} left the config; its forwarder runs on until "
+                                "the children of its repositories finish")
+                fwd.retiring = True
+                continue
+            self._drop(key)
+            removed.append(key)
+        for key, target in wanted.items():
+            if key in self.forwarders:
+                self.forwarders[key].retiring = False  # back in the config
+                continue
+            fwd = Forwarder(target, next_start_at=now)
+            fwd.log_path = os.path.join(self.root, "logs", "forwarders", f"{key}.log")
+            if target.kind == "org" and target.name.lower() in pending:
+                fwd.type_ok, fwd.state = False, "checking"  # never assume an organization
+            self.forwarders[key] = fwd
+            self.receiver.allow(key)
+            od.log_line(f"push: added a forwarder for {target.label} (new in the config)")
+        rotation_changed = cfg.rotate_seconds != self.cfg.rotate_seconds
+        self.cfg = cfg
+        if rotation_changed:
+            for fwd in self.forwarders.values():
+                if fwd.state == "up":
+                    fwd.rotate_at = self._rotate_at(fwd, now)
+        self.save()
+        return removed
+
+    def retire(self, still: Iterable[str]) -> List[str]:
+        """Stop each retiring forwarder that covers none of the repositories in `still` (those with
+        live children). Returns the keys stopped. Costs nothing while none is retiring."""
+        if not any(fwd.retiring for fwd in self.forwarders.values()):
+            return []
+        busy = [str(repo) for repo in still]
+        done = [key for key, fwd in self.forwarders.items()
+                if fwd.retiring and not any(fwd.target.covers(repo) for repo in busy)]
+        for key in done:
+            self._drop(key)
+        if done:
+            self.save()
+        return done
+
+    def _drop(self, key: str) -> None:
+        """Stop and forget one forwarder; a late POST to its path is refused."""
+        fwd = self.forwarders.pop(key)
+        self.receiver.forbid(key)
+        if fwd.proc is not None:
+            self._stop(fwd)
+        od.log_line(f"push: stopped the forwarder for {fwd.target.label}: no longer in the config")
+
     def shutdown(self) -> None:
         """Stop every forwarder (their hooks disappear within seconds) and the receiver."""
         self.stopping = True
@@ -1047,7 +1120,7 @@ class Supervisor:
                 "target": fwd.target.label, "kind": fwd.target.kind, "name": fwd.target.name,
                 "state": fwd.state, "pid": fwd.proc.pid if fwd.proc is not None else None,
                 "uptime_s": int(now - fwd.up_since) if fwd.up_since is not None else None,
-                "restarts": fwd.restarts, "rotations": fwd.rotations, "last_error": mask(fwd.last_error) if fwd.last_error else "",
+                "restarts": fwd.restarts, "rotations": fwd.rotations, "retiring": fwd.retiring, "last_error": mask(fwd.last_error) if fwd.last_error else "",
                 "last_exit": fwd.last_exit, "last_event_at": fwd.last_event_at,
                 "last_catchup_at": fwd.last_catchup_at, "hook_id": fwd.hook_id, "events": fwd.events,
                 "retry_in_s": int(max(0.0, fwd.next_start_at - now))

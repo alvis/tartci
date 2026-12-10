@@ -242,6 +242,7 @@ The dispatcher, `tartci owners`:
 tartci owners run         # the LaunchAgent's process
 tartci owners dry-run     # print what would be served, start nothing
 tartci owners status      # repositories, children, headroom, pinned commit
+tartci owners reload      # re-read owners.toml in place; running jobs are kept
 tartci owners install     # pin a commit, write and load the LaunchAgent
 tartci owners uninstall   # unload and remove it; keep goldens and config
 ```
@@ -732,6 +733,85 @@ child is not started, never silently started without the disclaim. The
 dispatcher logs which path is active once at startup (`spawn=disclaimed
 posix_spawn` or `Popen fallback`, with a warning) and `tartci owners status`
 shows it as `child spawn:`. [Gotchas](gotchas.md) has the details.
+
+### Changing the config
+
+The dispatcher reads `owners.toml` when it starts and when it is told to
+reload. Check an edit first, then reload:
+
+```bash
+./tartci owners dry-run    # validates the file and shows what it would serve; starts nothing
+./tartci owners reload     # the running dispatcher re-reads it; no restart
+./tartci owners status     # "last reload: applied (max_jobs changed)"
+```
+
+`reload` validates the file the dispatcher reads (the path `status` shows on
+its `config:` line) and sends that process SIGHUP. The dispatcher applies the
+new config on its next tick, without restarting, and `reload` prints the
+outcome. Nothing running is restarted:
+
+- **Running children keep their jobs**, their VMs and the sizes they started
+  with.
+- **`max_jobs`, `max_macos`, `[golden]` and the `*_vm_*` sizes** apply to the
+  next child. Lowering a cap only stops new starts; nothing running is
+  stopped. Raising `max_jobs` rescans the backlog at once, but a running
+  child keeps the VM lease share it started with (1/`max_jobs` of the
+  budget at its start). New children start only as the budget those shares
+  hold frees up, so the pool reaches the new count as older children end,
+  never over-committing VM memory or disk.
+- **`owners`, `repos` and `exclude_repos`**: forwarders of the targets that
+  stay keep running. A removed target's forwarder keeps running while a
+  child runs for one of its repositories that the config no longer names, so
+  the fork-head guard still hears that repository's events (a repository the
+  config still names is covered by a forwarder it keeps) (`status` shows it as `retiring`); it stops
+  (GitHub removes its hook) once those children end. A new target's
+  forwarder is started (a new owner's account type is read
+  first, as at startup). Everything is listed again at once, so a new
+  repository is served without waiting for a catch-up.
+- **A repository the config no longer names** (removed, or added to
+  `exclude_repos`) stops being served at once. Its waiting children are
+  stopped, because they could still take one of its jobs. Its assigned
+  children finish their jobs under the fork-head guard. A child counts as
+  assigned once it writes its `job-running` state, up to about 6 s after
+  GitHub gave it the job, so a child that took a job in those last seconds
+  is stopped too.
+- **`rotate_seconds`** re-plans each up forwarder's next rotation.
+
+A reload is all or nothing. The dispatcher rejects it, logs why and keeps
+running the old config when the file does not parse, when a new owner is a
+personal account, or when it changes a key that is bound at startup:
+`gh_cli`, `forwarder_gh_config_dir` or `forwarder_port`. `reload` exits 0
+when the config was applied or had no change, and 2 when the file is invalid
+(it then signals nothing) or the dispatcher rejected it. It exits 1 when no
+dispatcher runs or its identity cannot be confirmed, 3 when the running
+dispatcher cannot reload or did not answer, and 4 when applying the config
+failed part way (the dispatcher logs the error and keeps running; check
+`status`, then reload again, which applies the same file again whole, or
+restart as below). [Commands](agents/commands.md) has every case.
+
+**When a restart is needed.** A change to a restart-only key, a new tartci
+commit (`install`), and a dispatcher started from a commit older than
+`reload` all need a restart. A restart of any kind
+(`install`, `uninstall`, `tartci launchd reload`, `launchctl kickstart -k`,
+`launchctl bootout`, a signal) sends the dispatcher SIGTERM. It then stops
+every child, each child deletes its VM, and every job in flight fails.
+`reload` never signals a dispatcher that predates it, because SIGHUP would
+stop that process the same way. Restart only once the pool is idle:
+
+```bash
+./tartci owners dry-run                                   # 1. the new config is valid (exit 2 if not)
+./tartci pool drain                                       # 2. admit no new child; running jobs continue
+./tartci owners status                                    # 3. repeat until it shows "children: 0"
+./tartci launchd reload com.danielraffel.tartci.owners    # 4. restart; refuses (exit 3) while a job runs
+./tartci pool undrain                                     # 5. admit again
+```
+
+For a new commit, run `./tartci owners install` from the reviewed checkout
+in step 4 instead. Jobs that queue during the drain wait on GitHub and are
+picked up after step 5: the restarted dispatcher lists every owner and each
+forwarder's catch-up scans its repositories. Never pass `--force` or
+`--allow-mid-job` to `launchd reload`, and never `kickstart -k` the agent,
+to save the wait: either one fails every running job.
 
 ## Golden toolset
 
