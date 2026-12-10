@@ -509,7 +509,7 @@ class InstallTests(ServiceCase):
 
         with self.assertRaises(svc.ServiceError) as caught:
             svc.install(self.layout, self.checkout, self.config, "HEAD", False, run=spy, which=self.tools.get, uid=501,
-                        log=self.lines.append, load_config=self.load_config)
+                        log=self.lines.append, load_config=self.load_config, forwarder_login=self.forwarder_login)
         self.assertIn("auth status", str(caught.exception))
         self.assertNotIn("GH_TOKEN", seen["env"])
         self.assertNotIn("GITHUB_TOKEN", seen["env"])
