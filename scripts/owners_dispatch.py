@@ -2300,6 +2300,7 @@ class Dispatcher:
         self.config_path, self.load, self.check_owners = config_path, load, check_owners
         self.config_loaded_at = clock()
         self.reload_generation = 0  # reload requests answered (applied, unchanged or rejected)
+        self._applied_cfg = cfg  # the last config applied whole: a reload that failed part way is redone
         self.last_reload: Optional[Dict[str, Any]] = None
         self._reload_requested = False
         self._relist_all = False  # a reload changed what is served: the next push tick lists everything
@@ -2389,12 +2390,13 @@ class Dispatcher:
             if not self.config_path:
                 raise ConfigError("this dispatcher was started without a config path")
             new = self.load(self.config_path)
-            changed = config_changes(self.cfg, new)
+            # against the last config applied whole, so a reload that failed part way is applied again
+            changed = config_changes(self._applied_cfg, new)
             fixed = [key for key in changed if key in RELOAD_RESTART_KEYS]
             if fixed:
                 raise ConfigError(f"{', '.join(fixed)} cannot change while the dispatcher runs; restart it "
                                   "at an idle point (docs/owner-pool.md, \"Changing the config\")")
-            known = {owner.lower() for owner in self.cfg.owners}
+            known = {owner.lower() for owner in self._applied_cfg.owners}
             added = [owner for owner in new.owners if owner.lower() not in known]
             unverified: Dict[str, str] = {}
             if added:
@@ -2413,11 +2415,12 @@ class Dispatcher:
             else:
                 try:
                     self._apply_config(new, unverified)
-                except Exception as error:  # half applied: say so loudly; a restart re-reads it whole
+                except Exception as error:  # half applied: say so loudly; the next reload applies it again
                     result.update(outcome="failed", changed=changed, error=f"{type(error).__name__}: {error}")
-                    log_line(f"ERR reload failed part way ({result['error']}): restart the dispatcher at an "
-                             "idle point so it reads the config whole")
+                    log_line(f"ERR reload failed part way ({result['error']}): reload again to apply it whole, "
+                             "or restart the dispatcher at an idle point")
                 else:
+                    self._applied_cfg = new
                     result.update(outcome="applied", changed=changed)
                     log_line(f"reload applied: {', '.join(changed)} changed; running children keep their jobs")
             if result["outcome"] != "failed":
@@ -2427,12 +2430,17 @@ class Dispatcher:
         return result
 
     def _apply_config(self, new: Config, unverified: Dict[str, str]) -> None:
-        """Swap `new` in everywhere the config is read, then stop serving what it no longer names."""
-        removed = self.push.reconfigure(new, unverified, keep={c.repo for c in self.sched.children.values()})
+        """Swap `new` in everywhere the config is read, then stop serving what it no longer names.
+        Idempotent: a reload that raised part way applies the same config again from the start."""
+        removed = self.push.reconfigure(new, unverified, keep=self._unconfigured_child_repos(new))
         for key in removed:
             self._catchup.pop(key, None)
             self._catchup_waiting.pop(key, None)
         self.cfg = new
+        # List everything again on the next tick (new owners and repositories become served, and are
+        # scanned once listed), and rescan the backlog in case a cap was raised.
+        self._relist_all = True
+        self._capacity_freed = True
         self.sched.reconfigure(new)
         self.directory.cfg = new
         if self.reaper is not None:
@@ -2444,10 +2452,12 @@ class Dispatcher:
         self._relist_at = {full: at for full, at in self._relist_at.items() if configured(new, full)}
         self._prune_unserved()
         self._stop_unconfigured()
-        # List everything again on the next tick (new owners and repositories become served, and are
-        # scanned once listed), and rescan the backlog in case a cap was raised.
-        self._relist_all = True
-        self._capacity_freed = True
+
+    def _unconfigured_child_repos(self, cfg: Config) -> set:
+        """Repositories with children that `cfg` no longer names: a forwarder that left the config
+        runs on for these only (the fork-head guard needs their events); a repository still named is
+        covered by a forwarder the config keeps."""
+        return {c.repo for c in self.sched.children.values() if not configured(cfg, c.repo)}
 
     def _stop_unconfigured(self) -> None:
         """Children of a repository the config no longer names: the waiting ones are stopped (they
@@ -3112,7 +3122,7 @@ class Dispatcher:
         except Exception as error:
             self._tick_error("observing children", error)
         try:
-            for key in self.push.retire({c.repo for c in self.sched.children.values()}):
+            for key in self.push.retire(self._unconfigured_child_repos(self.cfg)):
                 self._catchup.pop(key, None)
                 self._catchup_waiting.pop(key, None)
         except Exception as error:
@@ -3661,7 +3671,8 @@ def cmd_reload(args: argparse.Namespace, sleep: Callable[[float], None] = time.s
     Exit 0 applied (or no change), 1 no dispatcher running (or not verifiably the one that wrote
     the status), 2 the config is invalid or the dispatcher rejected it (it keeps running the old
     one), 3 the dispatcher cannot reload (an older commit, never signalled) or did not answer
-    within --timeout, 4 it applied part of the config and failed (restart it at an idle point)."""
+    within --timeout, 4 it applied part of the config and failed (reload again, or restart it at
+    an idle point)."""
     def say(message: str) -> None:
         print(_mask_tokens(f"owners reload: {message}"))
 
@@ -3702,16 +3713,24 @@ def cmd_reload(args: argparse.Namespace, sleep: Callable[[float], None] = time.s
     # Read the generation just before the signal: a reload that finished since the first read is
     # not this one's answer.
     latest = read_snapshot(args.root) or {}
+    if latest.get("pid") != pid:
+        say(f"the dispatcher changed (pid {pid} -> {latest.get('pid')}) while the config was checked; "
+            "nothing was signalled. Try again")
+        return 1
     latest_config = latest.get("config") if isinstance(latest.get("config"), dict) else {}
-    before = int((latest_config if latest.get("pid") == pid else config).get("generation") or 0)
+    before = int(latest_config.get("generation") or 0)
+    # Only a reload that started after this signal read the file after it: one already in flight
+    # (another `reload`, or a signal sent a moment earlier) answers with an older start time.
+    sent_at = clock()
     kill(int(pid), signal.SIGHUP)
-    deadline = clock() + args.timeout
+    deadline = sent_at + args.timeout
     while clock() < deadline:
         sleep(0.5)
         latest = read_snapshot(args.root) or {}
         now_config = latest.get("config") if isinstance(latest.get("config"), dict) else {}
-        if latest.get("pid") == pid and int(now_config.get("generation") or 0) > before:
-            result = now_config.get("last_reload") if isinstance(now_config.get("last_reload"), dict) else {}
+        result = now_config.get("last_reload") if isinstance(now_config.get("last_reload"), dict) else {}
+        if latest.get("pid") == pid and int(now_config.get("generation") or 0) > before \
+                and float(result.get("at") or 0) >= sent_at:
             say(f"{format_reload(result)} ({path})")
             outcome = result.get("outcome")
             if outcome in ("applied", "unchanged"):

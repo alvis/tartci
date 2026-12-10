@@ -285,6 +285,31 @@ class DispatcherReloadTests(PushDispatcherHarness):
         self.assertEqual((result["outcome"], result["error"]), ("failed", "RuntimeError: boom"))
         self.assertEqual(disp.config_loaded_at, read_at)
 
+    def test_a_reload_that_failed_after_the_swap_is_applied_again(self) -> None:
+        disp, push, _ = self.reloading(self.two_repos([]))
+        self.caught_up(disp, push)
+        with mock.patch.object(disp, "_stop_unconfigured", side_effect=RuntimeError("boom")):
+            first = self.reload(disp, max_jobs=5)
+        self.assertEqual(first["outcome"], "failed")
+        self.assertEqual(disp.cfg.max_jobs, 5)  # swapped before the failure...
+        again = self.reload(disp, max_jobs=5)
+        # ...so the same file is not "no change": it is applied again, whole
+        self.assertEqual((again["outcome"], again["changed"]), ("applied", ["max_jobs"]))
+        self.assertEqual(self.reload(disp, max_jobs=5)["outcome"], "unchanged")
+
+    def test_a_repository_moved_to_another_target_does_not_keep_the_old_forwarder(self) -> None:
+        disp, push, _ = self.reloading(self.two_repos([], [job_json(1, ["self-hosted", "linux-a64"])]))
+        self.caught_up(disp, push)
+        (busy,) = disp.sched.children.values()
+        self.write_state(busy, "job-running")
+        self.next_cfg = {"repos": ["org1/b"]}  # the organization goes; its repository stays, by name
+        disp.request_reload()
+        self.ticks(disp, 1)
+        self.assertEqual(disp.last_reload["outcome"], "applied")  # type: ignore[index]
+        self.assertEqual(push.retiring, {})  # org1/b is covered by its own forwarder now
+        self.assertEqual([t.key for t in push.targets], [t.key for t in op.targets_for(disp.cfg)])
+        self.assertEqual(self.sent, [])  # its job goes on
+
     def test_a_successful_full_listing_clears_the_relist(self) -> None:
         disp, push, gh = self.reloading(self.two_repos([]))
         self.caught_up(disp, push)
@@ -394,6 +419,38 @@ class ReloadCommandTests(unittest.TestCase):
             code, out = self.run_reload()
         self.assertEqual((code, sent), (0, [signal.SIGHUP]))
         self.assertIn("applied", out)
+
+    def test_an_answer_from_a_reload_already_in_flight_is_not_taken(self) -> None:
+        self.ready()
+        self.now = 100.0
+        answers = [  # the in-flight reload (started before the signal) lands first, then this one
+            {"generation": 3, "last_reload": {"outcome": "rejected", "error": "theirs", "generation": 3, "at": 99.0}},
+            {"generation": 4, "last_reload": {"outcome": "applied", "changed": ["max_jobs"], "generation": 4,
+                                              "at": 100.5}},
+        ]
+        self.answer = None
+
+        def sleep(seconds: float) -> None:
+            self.now += seconds
+            if answers:
+                self.snapshot(dict({"path": "/cfg/owners.toml", "reload_signal": "HUP"}, **answers.pop(0)))
+        self.sleep = sleep  # type: ignore[method-assign]
+        code, out = self.run_reload()
+        self.assertEqual(code, 0)
+        self.assertIn("applied (max_jobs changed)", out)
+        self.assertNotIn("theirs", out)
+
+    def test_a_dispatcher_replaced_while_checking_is_not_signalled(self) -> None:
+        self.ready()
+        real_load = od.load_config
+
+        def load_then_replaced(path: str) -> od.Config:
+            self.snapshot({"path": "/cfg/owners.toml", "reload_signal": "HUP", "generation": 0}, pid=self.pid + 1)
+            return real_load(path)
+        with mock.patch.object(od, "load_config", load_then_replaced):
+            code, out = self.run_reload()
+        self.assertEqual((code, self.kills), (1, []))
+        self.assertIn("changed", out)
 
     def test_rejected_by_the_dispatcher_exits_2(self) -> None:
         self.ready()

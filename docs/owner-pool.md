@@ -761,8 +761,9 @@ outcome. Nothing running is restarted:
   never over-committing VM memory or disk.
 - **`owners`, `repos` and `exclude_repos`**: forwarders of the targets that
   stay keep running. A removed target's forwarder keeps running while a
-  child of one of its repositories runs, so the fork-head guard still hears
-  that repository's events (`status` shows it as `retiring`); it stops
+  child runs for one of its repositories that the config no longer names, so
+  the fork-head guard still hears that repository's events (a repository the
+  config still names is covered by a forwarder it keeps) (`status` shows it as `retiring`); it stops
   (GitHub removes its hook) once those children end. A new target's
   forwarder is started (a new owner's account type is read
   first, as at startup). Everything is listed again at once, so a new
@@ -785,7 +786,8 @@ when the config was applied or had no change, and 2 when the file is invalid
 dispatcher runs or its identity cannot be confirmed, 3 when the running
 dispatcher cannot reload or did not answer, and 4 when applying the config
 failed part way (the dispatcher logs the error and keeps running; check
-`status`, then reload again or restart as below). [Commands](agents/commands.md) has every case.
+`status`, then reload again, which applies the same file again whole, or
+restart as below). [Commands](agents/commands.md) has every case.
 
 **When a restart is needed.** A change to a restart-only key, a new tartci
 commit (`install`), and a dispatcher started from a commit older than
