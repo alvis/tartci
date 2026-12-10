@@ -634,6 +634,24 @@ class FakePush:
     def shutdown(self) -> None:
         self.shut = True
 
+    def reconfigure(self, cfg: od.Config, unverified: Any = (), keep: Any = ()) -> List[str]:
+        wanted = {t.key: t for t in op.targets_for(cfg)}
+        busy = list(keep)
+        self.retiring = {t.key: t for t in self.targets
+                         if t.key not in wanted and any(t.covers(repo) for repo in busy)}
+        removed = [t.key for t in self.targets if t.key not in wanted and t.key not in self.retiring]
+        self.targets = list(wanted.values()) + list(self.retiring.values())
+        self.reconfigured = (cfg, dict(unverified) if isinstance(unverified, dict) else list(unverified))
+        return removed
+
+    def retire(self, still: Any) -> List[str]:
+        busy = list(still)
+        done = [key for key, t in getattr(self, "retiring", {}).items() if not any(t.covers(r) for r in busy)]
+        for key in done:
+            target = self.retiring.pop(key)
+            self.targets.remove(target)
+        return done
+
     def summary(self) -> Dict[str, Any]:
         return {"receiver": "127.0.0.1:1", "mode": "gh-webhook", "forwarders": [], "hook_api_requests": 0}
 

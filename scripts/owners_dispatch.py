@@ -5,6 +5,7 @@ owners on one host (see docs/owner-pool.md).
     tartci owners run       the dispatcher: scan, start `tartci serve --once` children
     tartci owners dry-run   print what would be served, start nothing, mint nothing
     tartci owners status    repositories, children, rate headroom, commit, service
+    tartci owners reload    make the running dispatcher re-read owners.toml (SIGHUP); children keep running
     tartci owners install   export a commit and load the LaunchAgent that runs `run` (scripts/owners_service.py)
     tartci owners uninstall unload and remove it; keep goldens and config
 
@@ -80,6 +81,14 @@ REMOVED_KEYS = {
 }
 RUN_LOCK_FILE = "run.lock"  # under <root>/state: one `tartci owners run` per pool root
 RUN_LOCKED_EXIT = 3  # another `run` holds the lock (launchd's KeepAlive retries every ThrottleInterval)
+# `reload` (SIGHUP) re-reads owners.toml in place. These keys are bound at startup (the dispatcher's own
+# `gh` client, the forwarder login, the receiver's port): a reload that changes one is rejected whole.
+RELOAD_RESTART_KEYS = ("gh_cli", "forwarder_gh_config_dir", "forwarder_port")
+RELOAD_SIGNAL = "HUP"  # advertised in the snapshot: `reload` never signals a dispatcher that does not name it
+RELOAD_WAIT_SECONDS = 30.0  # how long `tartci owners reload` waits for the dispatcher's answer
+RELOAD_UNSUPPORTED_EXIT = 3  # the running dispatcher cannot reload (older commit) or did not answer in time
+RELOAD_FAILED_EXIT = 4  # the dispatcher applied part of the config and failed: restart it at an idle point
+SHARE_EPSILON = 1e-9  # float slack when weighing children's lease shares against max_jobs
 AUTH_DOWN_LOG_SECONDS = 600.0  # GitHub rejecting the dispatcher's own login (401) is logged at most this often
 ASSIGN_LAG_SECONDS = 15  # GitHub's job list can trail the runner's own "running job"
 # A hinted job (a lane's `queued` event) that a clean scan does not list yet is rescanned on this
@@ -294,6 +303,33 @@ def load_config(path: str) -> Config:
     except (OSError, ValueError) as error:
         raise ConfigError(f"cannot read {path}: {error}") from error
     return parse_config(data)
+
+
+def config_changes(old: Config, new: Config) -> List[str]:
+    """The config keys whose values differ between `old` and `new` (VM sizes by their own key),
+    in field order. Lists compare as sets, case-insensitively: reordering is not a change."""
+    changed: List[str] = []
+    for field in dataclasses.fields(Config):
+        before, after = getattr(old, field.name), getattr(new, field.name)
+        if field.name == "vm_size":
+            changed += [key for axes in VM_SIZE_KEYS.values() for key, _ in axes.values()
+                        if before.get(key) != after.get(key)]
+            continue
+        if isinstance(before, list):
+            before, after = {str(i).lower() for i in before}, {str(i).lower() for i in after}
+        if before != after:
+            changed.append(field.name)
+    return changed
+
+
+def configured(cfg: Config, full: str) -> bool:
+    """`full` is in what `cfg` asks to serve: its owner is in `owners` or it is in `repos`, and
+    it is not excluded. Whether GitHub lets it be served is the Directory's question."""
+    lowered = full.lower()
+    if lowered in {name.lower() for name in cfg.exclude_repos}:
+        return False
+    return (lowered.split("/")[0] in {owner.lower() for owner in cfg.owners}
+            or lowered in {name.lower() for name in cfg.repos})
 
 
 # ------------------------------------------------------------------ GitHub client
@@ -1232,6 +1268,9 @@ class Child:
     adopted: bool = False
     terminating: bool = False  # we sent it SIGTERM (repository dropped): its exit is not a denial
     vm: str = ""  # the VM (= GitHub runner registration) name, once the child's state names it
+    # the max_jobs it was started with (its TARTCI_VM_LEASE_SHARE_SLOTS: it holds 1/share_slots of
+    # the lease budget); 0 when unknown (adopted from an older record): today's max_jobs
+    share_slots: int = 0
 
     @property
     def pair(self) -> Tuple[str, str]:
@@ -1288,12 +1327,33 @@ class Scheduler:
         self.backoff_until: Dict[Tuple[str, str], float] = {}
         self.admission_closed = False  # the last plan found tartci's admission closed
         self._counter = 0
+        self.macos_cap = self._macos_cap(cfg)
+
+    def _macos_cap(self, cfg: Config) -> int:
+        """`max_macos`, lowered (never raised) by TARTCI_MACOS_VM_CAP, within the hard maximum."""
         macos_cap = cfg.max_macos
         try:
             macos_cap = min(macos_cap, int(self.base_env.get("TARTCI_MACOS_VM_CAP", macos_cap)))
         except ValueError:
             pass
-        self.macos_cap = max(0, min(macos_cap, MACOS_HARD_MAX))
+        return max(0, min(macos_cap, MACOS_HARD_MAX))
+
+    def load(self) -> float:
+        """The children, in today's slots. Each child holds 1/share_slots of the lease budget, so one
+        started when max_jobs was N fills max_jobs/N of today's slots: after a reload raises
+        max_jobs, a new child (charged at the new, smaller share) starts only as the older ones
+        free their larger shares, and the lease budget is never over-committed."""
+        return sum(self.cfg.max_jobs / float(child.share_slots or self.cfg.max_jobs)
+                   for child in self.children.values())
+
+    def has_room(self) -> bool:
+        return self.load() + 1 <= self.cfg.max_jobs + SHARE_EPSILON
+
+    def reconfigure(self, cfg: Config) -> None:
+        """A reloaded config: caps, goldens and VM sizes apply to the children started from now
+        on. Running children keep what they were started with; lowered caps only stop new starts."""
+        self.cfg = cfg
+        self.macos_cap = self._macos_cap(cfg)
 
     # -- identity
     def _free_slot(self) -> int:
@@ -1335,12 +1395,12 @@ class Scheduler:
             for job in group[covering[pair]:]:
                 needs.append((job.created_at, job.job_id, pair))
         needs.sort()
-        total = len(self.children)
+        total = self.load()
         macos = sum(1 for c in self.children.values() if c.lane.os == "macos")
         now = self.clock()
         starts: List[Tuple[str, str]] = []
         for _, _, (repo, lane_label) in needs:
-            if total >= self.cfg.max_jobs:
+            if total + 1 > self.cfg.max_jobs + SHARE_EPSILON:
                 break
             lane = LANES[lane_label]
             if lane.os == "macos" and macos >= self.macos_cap:
@@ -1371,7 +1431,8 @@ class Scheduler:
             # lane, repo, slot and a pool-unique token that the leftover reaper checks.
             meta: Dict[str, Any] = {"name": name, "lane": lane_label, "repo": repo, "slot": slot,
                                     "token": secrets.token_hex(12), "spawned_at": now,
-                                    "dispatcher_pid": os.getpid(), "log": log_path}
+                                    "dispatcher_pid": os.getpid(), "log": log_path,
+                                    "share_slots": self.cfg.max_jobs}
             write_private_json(os.path.join(state_dir, CHILD_META), meta)
             try:
                 proc = self.spawn(child_argv(self.tartci, self.cfg, lane, repo), env, log_path)
@@ -1393,7 +1454,7 @@ class Scheduler:
         except BaseException:
             shutil.rmtree(state_dir, ignore_errors=True)
             raise
-        child = Child(name, lane, repo, slot, proc, state_dir, log_path, now)
+        child = Child(name, lane, repo, slot, proc, state_dir, log_path, now, share_slots=self.cfg.max_jobs)
         self.children[name] = child
         return child
 
@@ -1471,8 +1532,9 @@ class Scheduler:
     def stop_unassigned(self, repo: str, recent_since: Optional[float] = None) -> List[str]:
         """SIGTERM every child of `repo` that has not been assigned a job, and (given
         `recent_since`) those assigned at or after it (see `stop_children`). Used only
-        for SECURITY drops (and repositories whose owner listing failed): the repository
-        no longer qualifies (or cannot be vetted), and a waiting runner is
+        for SECURITY drops (and repositories whose owner listing failed, or that a reload
+        removed from the config): the repository no longer qualifies (or cannot be vetted,
+        or is no longer wanted), and a waiting runner is
         still registered with GitHub, which may hand it a job from the repository at any
         moment. runner.sh traps TERM and deletes its VM and registration. The state file
         lags GitHub's assignment, so a runner that took a job in the last moments may be
@@ -1551,7 +1613,9 @@ class Scheduler:
             except OSError:
                 pgid = number
             child = Child(name, LANES[lane_label], repo, int(slot), AdoptedProc(number, pgid, started, alive), path,
-                          str(meta.get("log") or ""), float(meta.get("spawned_at") or self.clock()), adopted=True)
+                          str(meta.get("log") or ""), float(meta.get("spawned_at") or self.clock()), adopted=True,
+                          share_slots=meta["share_slots"] if isinstance(meta.get("share_slots"), int)
+                          and meta["share_slots"] > 0 else 0)
             self.refresh(child)
             if child.assigned_at is not None:
                 # Assigned before the restart: when is not known, but the state file was
@@ -2226,8 +2290,20 @@ class Dispatcher:
                  alive: Optional[Callable[..., bool]] = None,
                  born: Optional[Callable[[str], Optional[float]]] = None,
                  reaper: Optional["ReapPass"] = None, *,
-                 push: Any) -> None:
+                 push: Any, config_path: str = "",
+                 load: Callable[[str], Config] = load_config,
+                 check_owners: Optional[Callable[[Sequence[str]], Dict[str, str]]] = None) -> None:
         self.reaper = reaper
+        # `reload` (SIGHUP): re-read `config_path` with `load`; `check_owners` reads the account
+        # type of owners the new config adds (owners_push.check_owner_types: a personal account
+        # raises ConfigError; an unreadable one is returned, and its forwarder waits for the type).
+        self.config_path, self.load, self.check_owners = config_path, load, check_owners
+        self.config_loaded_at = clock()
+        self.reload_generation = 0  # reload requests answered (applied, unchanged or rejected)
+        self.last_reload: Optional[Dict[str, Any]] = None
+        self._reload_requested = False
+        self._relist_all = False  # a reload changed what is served: the next push tick lists everything
+        self.pid_started = ""  # this process's start time (`ps -o lstart`): `reload` verifies it before signalling
         # The push supervisor (owners_push.Supervisor): the only source of scans besides local
         # triggers (a freed slot, a backoff's end, a retry). Nothing is polled.
         self.push = push
@@ -2295,6 +2371,90 @@ class Dispatcher:
         self.scan_counts: Dict[str, int] = collections.Counter()  # why scans ran
         self.events_seen: Dict[str, int] = collections.Counter()
         self.last_scan_at = 0.0
+
+    def request_reload(self) -> None:
+        """Signal handler (SIGHUP): only note the request; the next tick re-reads the config."""
+        self._reload_requested = True
+
+    def reload(self) -> Dict[str, Any]:
+        """Re-read owners.toml and apply it in place. Nothing running is restarted: children keep
+        their jobs (a removed repository's waiting children are stopped, its assigned ones finish),
+        unchanged forwarders keep running, and caps, goldens and VM sizes apply to the next child.
+        An invalid config, a change of a RELOAD_RESTART_KEYS key or a personal account among the new
+        owners rejects the whole reload and keeps the running config. Never raises."""
+        self._reload_requested = False
+        self.reload_generation += 1
+        result: Dict[str, Any] = {"generation": self.reload_generation, "at": self.clock(), "changed": []}
+        try:
+            if not self.config_path:
+                raise ConfigError("this dispatcher was started without a config path")
+            new = self.load(self.config_path)
+            changed = config_changes(self.cfg, new)
+            fixed = [key for key in changed if key in RELOAD_RESTART_KEYS]
+            if fixed:
+                raise ConfigError(f"{', '.join(fixed)} cannot change while the dispatcher runs; restart it "
+                                  "at an idle point (docs/owner-pool.md, \"Changing the config\")")
+            known = {owner.lower() for owner in self.cfg.owners}
+            added = [owner for owner in new.owners if owner.lower() not in known]
+            unverified: Dict[str, str] = {}
+            if added:
+                unverified = (self.check_owners(added) if self.check_owners is not None
+                              else {owner: "not checked" for owner in added})
+        except ConfigError as error:
+            result.update(outcome="rejected", error=str(error))
+            log_line(f"reload rejected: {error}; the running config is kept")
+        except Exception as error:  # an unreadable file, a failed account-type read...: keep what runs
+            result.update(outcome="rejected", error=f"{type(error).__name__}: {error}")
+            log_line(f"reload rejected: {result['error']}; the running config is kept")
+        else:
+            if not changed:
+                result.update(outcome="unchanged")
+                log_line(f"reload: {self.config_path} has no change")
+            else:
+                try:
+                    self._apply_config(new, unverified)
+                except Exception as error:  # half applied: say so loudly; a restart re-reads it whole
+                    result.update(outcome="failed", changed=changed, error=f"{type(error).__name__}: {error}")
+                    log_line(f"ERR reload failed part way ({result['error']}): restart the dispatcher at an "
+                             "idle point so it reads the config whole")
+                else:
+                    result.update(outcome="applied", changed=changed)
+                    log_line(f"reload applied: {', '.join(changed)} changed; running children keep their jobs")
+            if result["outcome"] != "failed":
+                self.config_loaded_at = self.clock()
+        self.last_reload = result
+        self.write_snapshot()
+        return result
+
+    def _apply_config(self, new: Config, unverified: Dict[str, str]) -> None:
+        """Swap `new` in everywhere the config is read, then stop serving what it no longer names."""
+        removed = self.push.reconfigure(new, unverified, keep={c.repo for c in self.sched.children.values()})
+        for key in removed:
+            self._catchup.pop(key, None)
+            self._catchup_waiting.pop(key, None)
+        self.cfg = new
+        self.sched.reconfigure(new)
+        self.directory.cfg = new
+        if self.reaper is not None:
+            self.reaper.cfg = new
+        current = self.directory.current
+        for full in [full for full in current.served if not configured(new, full)]:
+            self.directory.drop(full, "no longer in the config (reload)", security=False)
+        self._unknown = {full for full in self._unknown if configured(new, full)}
+        self._relist_at = {full: at for full, at in self._relist_at.items() if configured(new, full)}
+        self._prune_unserved()
+        self._stop_unconfigured()
+        # List everything again on the next tick (new owners and repositories become served, and are
+        # scanned once listed), and rescan the backlog in case a cap was raised.
+        self._relist_all = True
+        self._capacity_freed = True
+
+    def _stop_unconfigured(self) -> None:
+        """Children of a repository the config no longer names: the waiting ones are stopped (they
+        could still take a job of it), the assigned ones finish their job, under the fork-head guard."""
+        for repo in sorted({c.repo for c in self.sched.children.values() if not configured(self.cfg, c.repo)}):
+            for name in self.sched.stop_unassigned(repo):
+                log_line(f"stopping {name}: waiting child of {repo}, which is no longer in the config")
 
     def request_stop(self, signum: int) -> None:
         """Signal handler: stop admitting at once (a scan already in flight must not
@@ -2374,7 +2534,10 @@ class Dispatcher:
         nothing is remembered as served): then it is unknown, not refused: its waiting
         children are stopped, its assigned ones are left to the fork-head guard."""
         current = self.directory.current
+        self._stop_unconfigured()  # removed by a reload: waiting children stop, assigned ones finish
         for repo in sorted({c.repo for c in self.sched.children.values() if c.repo not in current.served}):
+            if not configured(self.cfg, repo):
+                continue
             if repo in current.refused and repo not in current.refused_security:
                 log_line(f"{repo} is no longer served ({current.refused[repo]}): its children expire on their own")
                 continue
@@ -2637,7 +2800,7 @@ class Dispatcher:
             self._capacity_freed = False
             return set()
         due = {full for full, until in self._backlog.items() if 0.0 < until <= now}
-        freed = self._capacity_freed and len(self.sched.children) < self.cfg.max_jobs
+        freed = self._capacity_freed and self.sched.has_room()
         if not freed and self.sched.admission_closed and now >= self._admission_recheck_at:
             self._admission_recheck_at = now + ADMISSION_RECHECK_SECONDS  # a local check, no GitHub call
             freed = bool(self.sched.admission())
@@ -2778,7 +2941,7 @@ class Dispatcher:
         current = self.directory.current
         known = {name.lower() for name in current.refused} | {name.lower() for name in self.cfg.exclude_repos}
         target = self.push.covering(repo)
-        if repo.lower() not in known and target is not None and target.kind == "org" \
+        if repo.lower() not in known and configured(self.cfg, repo) and target is not None and target.kind == "org" \
                 and not any(c.repo.lower() == repo.lower() for c in self.sched.children.values()):
             self._unknown.add(repo)
 
@@ -2810,7 +2973,7 @@ class Dispatcher:
         if current.fetched_at:
             self._prune_unserved()
         since = now - self.last_discovery
-        full = not current.fetched_at or bool(self._catchup and since >= DISCOVERY_SECONDS)
+        full = not current.fetched_at or bool(self._catchup and since >= DISCOVERY_SECONDS) or self._relist_all
         only: set = set()
         unknown = set(self._unknown)
         # an unknown repository whose owner listing failed waits for that listing's own retry
@@ -2890,6 +3053,8 @@ class Dispatcher:
             self._push_retry_at = self.clock() + self._retry_delay(self._push_failures)
             raise
         self._push_failures = 0
+        if full:
+            self._relist_all = False  # a failed cycle keeps it: the reload's listing is retried
         if discover:
             self._after_listing(tried, unknown, now)
         self._prune_unserved()  # no longer served: the guard watches any children it has
@@ -2928,6 +3093,8 @@ class Dispatcher:
     def tick(self) -> None:
         """One pass. It never raises: a failure here is logged, and a failed scan
         cycle counts toward the sustained-failure rule; the children keep running."""
+        if self._reload_requested and self._stop_signal is None:
+            self.reload()  # never raises
         try:
             for child, code in self.sched.observe():
                 assigned = "assigned" if child.assigned_at is not None else "never assigned"
@@ -2944,6 +3111,12 @@ class Dispatcher:
                     self._reap_candidates[child.repo] = self.clock()  # it may have left a registration
         except Exception as error:
             self._tick_error("observing children", error)
+        try:
+            for key in self.push.retire({c.repo for c in self.sched.children.values()}):
+                self._catchup.pop(key, None)
+                self._catchup_waiting.pop(key, None)
+        except Exception as error:
+            self._tick_error("retiring forwarders", error)
         try:
             self.push_tick()
         except Exception as error:
@@ -3060,8 +3233,12 @@ class Dispatcher:
     def snapshot(self, final: bool = False) -> Dict[str, Any]:
         current = self.directory.current
         return {
-            "pid": os.getpid(), "running": not final, "commit": self.commit,
+            "pid": os.getpid(), "pid_started": self.pid_started, "running": not final, "commit": self.commit,
             "started_at": self.started_at, "updated_at": self.clock(),
+            # `reload_signal` tells `tartci owners reload` this process handles it (an older one dies of it)
+            "config": {"path": self.config_path, "loaded_at": self.config_loaded_at,
+                       "reload_signal": RELOAD_SIGNAL, "generation": self.reload_generation,
+                       "last_reload": self.last_reload},
             "max_jobs": self.cfg.max_jobs, "macos_cap": self.sched.macos_cap,
             "vm_size": self.cfg.vm_size_view(),
             "admitting": not self.sched.stopping, "tick_errors": self.tick_errors,
@@ -3239,6 +3416,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     root = args.root
     import owners_push  # noqa: PLC0415
 
+    # SIGHUP's default action kills: until the dispatcher can reload, a `reload` sent now is ignored.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     # One dispatcher per pool root: a second `run` (a mistaken manual one while the service runs)
     # must not reach `stop_recorded`, which would stop the running service's forwarders.
     lock = take_run_lock(root)
@@ -3287,9 +3466,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     sched = Scheduler(cfg, root, tartci_root, spawn=spawn_process,
                       admission=lambda: pool_admission_open(tartci_root))
     dispatcher = Dispatcher(cfg, root, tartci_root, client, sched, Scanner(client), Directory(client, cfg),
-                            reaper=ReapPass(cfg, root, tartci_root), push=push)
+                            reaper=ReapPass(cfg, root, tartci_root), push=push,
+                            config_path=os.path.abspath(args.config),
+                            check_owners=lambda owners: owners_push.check_owner_types(client, owners))
+    dispatcher.pid_started = process_started_at(os.getpid()) or ""
     signal.signal(signal.SIGTERM, lambda signum, _frame: dispatcher.request_stop(signum))
     signal.signal(signal.SIGINT, lambda signum, _frame: dispatcher.request_stop(signum))
+    signal.signal(signal.SIGHUP, lambda _signum, _frame: dispatcher.request_reload())
     try:
         return dispatcher.run()
     finally:
@@ -3353,6 +3536,8 @@ def lines_for_discovery(disc: Any, now: float, emit: Callable[[str], None]) -> N
             parts.append(f"for {_span(float(row['uptime_s']))}")
         if state == "up" and row.get("rotate_in_s") is not None:
             parts.append(f"rotates in {_span(float(row['rotate_in_s']))}")
+        if row.get("retiring"):
+            parts.append("retiring (left the config; stops when its children finish)")
         if row.get("retry_in_s") is not None and state != "up":
             parts.append(f"retry in {row['retry_in_s']}s")
         parts.append(f"restarts={row.get('restarts', 0)}")
@@ -3401,6 +3586,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         emit(line)
     emit(f"owners dispatcher: {'running' if alive else 'NOT running'} pid={snap.get('pid')} commit={snap.get('commit')}")
     emit(f"  admitting={snap.get('admitting')} max_jobs={snap.get('max_jobs')} macos_cap={snap.get('macos_cap')}")
+    config = snap.get("config")
+    if isinstance(config, dict):  # absent from a snapshot written before `reload` existed
+        emit(f"  config: {config.get('path') or '-'}, read {_span(time.time() - float(config.get('loaded_at') or 0))} ago")
+        last = config.get("last_reload")
+        if isinstance(last, dict):
+            emit(f"  {format_reload(last)} ({_span(time.time() - float(last.get('at') or 0))} ago)")
     if "vm_size" in snap:  # absent from a snapshot written before sizes were configurable
         emit(f"  {format_vm_size(snap['vm_size'])}")
     if snap.get("spawn"):
@@ -3445,6 +3636,92 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if alive else 1
 
 
+def format_reload(result: Dict[str, Any]) -> str:
+    """One line for a reload's outcome, as `status` and `reload` print it."""
+    outcome = str(result.get("outcome") or "unknown")
+    if outcome == "applied":
+        return f"last reload: applied ({', '.join(result.get('changed') or [])} changed)"
+    if outcome == "unchanged":
+        return "last reload: no change"
+    return f"last reload: {outcome.upper()}: {result.get('error') or '-'}"
+
+
+def read_snapshot(root: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(os.path.join(root, "state", "dispatcher.json"), encoding="utf-8") as handle:
+            snap = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return snap if isinstance(snap, dict) else None
+
+
+def cmd_reload(args: argparse.Namespace, sleep: Callable[[float], None] = time.sleep,
+               clock: Callable[[], float] = time.time, kill: Callable[[int, int], None] = os.kill) -> int:
+    """Validate the config the running dispatcher reads, send it SIGHUP, and wait for its answer.
+    Exit 0 applied (or no change), 1 no dispatcher running (or not verifiably the one that wrote
+    the status), 2 the config is invalid or the dispatcher rejected it (it keeps running the old
+    one), 3 the dispatcher cannot reload (an older commit, never signalled) or did not answer
+    within --timeout, 4 it applied part of the config and failed (restart it at an idle point)."""
+    def say(message: str) -> None:
+        print(_mask_tokens(f"owners reload: {message}"))
+
+    snap = read_snapshot(args.root)
+    pid, started = (snap or {}).get("pid"), str((snap or {}).get("pid_started") or "")
+    if not snap or not snap.get("running") or not pid_alive(pid):
+        say(f"no dispatcher is running for {args.root}; the config is read when it starts")
+        return 1
+    try:
+        with open(os.path.join(args.root, "state", RUN_LOCK_FILE), encoding="utf-8") as handle:
+            holder = handle.read().strip()
+    except OSError:
+        holder = ""
+    config = snap.get("config") if isinstance(snap.get("config"), dict) else {}
+    if config.get("reload_signal") == RELOAD_SIGNAL and not started:
+        say(f"the dispatcher (pid {pid}) could not record its start time, so it cannot be verified "
+            "before signalling; nothing was signalled. See `tartci owners status`")
+        return 1
+    if config.get("reload_signal") != RELOAD_SIGNAL:
+        say(f"the running dispatcher (pid {pid}, commit {snap.get('commit') or '?'}) predates `owners reload`, "
+            "and the signal would stop it; nothing was signalled. Restart it once at an idle point "
+            "(docs/owner-pool.md, \"Changing the config\"); later changes can be reloaded")
+        return RELOAD_UNSUPPORTED_EXIT
+    path = str(config.get("path") or args.config)
+    if os.path.abspath(args.config) != os.path.abspath(path):
+        say(f"the dispatcher reads {path}, not {args.config}: validating and reloading {path}")
+    try:
+        load_config(path)
+    except ConfigError as error:
+        say(f"{error}; nothing was signalled, the dispatcher keeps its running config")
+        return 2
+    # The pid must be the dispatcher itself (the run lock's holder, started when recorded), never a
+    # recycled pid: SIGHUP kills a process that does not handle it.
+    if holder != str(pid) or not same_process(pid, started):
+        say(f"pid {pid} is not the dispatcher that wrote the status (it holds no run lock, or started at "
+            "another time); nothing was signalled. Try again in a few seconds")
+        return 1
+    # Read the generation just before the signal: a reload that finished since the first read is
+    # not this one's answer.
+    latest = read_snapshot(args.root) or {}
+    latest_config = latest.get("config") if isinstance(latest.get("config"), dict) else {}
+    before = int((latest_config if latest.get("pid") == pid else config).get("generation") or 0)
+    kill(int(pid), signal.SIGHUP)
+    deadline = clock() + args.timeout
+    while clock() < deadline:
+        sleep(0.5)
+        latest = read_snapshot(args.root) or {}
+        now_config = latest.get("config") if isinstance(latest.get("config"), dict) else {}
+        if latest.get("pid") == pid and int(now_config.get("generation") or 0) > before:
+            result = now_config.get("last_reload") if isinstance(now_config.get("last_reload"), dict) else {}
+            say(f"{format_reload(result)} ({path})")
+            outcome = result.get("outcome")
+            if outcome in ("applied", "unchanged"):
+                return 0
+            return 2 if outcome == "rejected" else RELOAD_FAILED_EXIT
+    say(f"no answer from pid {pid} within {args.timeout:.0f}s; see ~/Library/Logs/tartci/owners.out.log "
+        "and `tartci owners status`")
+    return RELOAD_UNSUPPORTED_EXIT
+
+
 def cmd_service(args: argparse.Namespace) -> int:
     """install / uninstall (scripts/owners_service.py, imported here so `run` never loads it)."""
     import owners_service as svc  # noqa: PLC0415
@@ -3470,6 +3747,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dry.add_argument("--scans", type=int, default=1, help="repeat the scan (measures 304 reuse)")
     status = sub.add_parser("status", help="repositories, children, headroom, pinned commit, service")
     status.add_argument("--json", action="store_true")
+    reload = sub.add_parser("reload", help="make the running dispatcher re-read the config; running jobs are kept")
+    reload.add_argument("--timeout", type=float, default=RELOAD_WAIT_SECONDS,
+                        help=f"seconds to wait for its answer (default {RELOAD_WAIT_SECONDS:.0f})")
     install = sub.add_parser("install", help="export a commit and load the per-user LaunchAgent that runs the dispatcher")
     install.add_argument("--config", default=argparse.SUPPRESS, help="owners.toml the agent serves (default: the global --config)")
     install.add_argument("--rev", default="HEAD",
@@ -3482,7 +3762,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.command in ("install", "uninstall"):
             return cmd_service(args)
-        return {"run": cmd_run, "dry-run": cmd_dry_run, "status": cmd_status}[args.command](args)
+        return {"run": cmd_run, "dry-run": cmd_dry_run, "status": cmd_status,
+                "reload": cmd_reload}[args.command](args)
     except ConfigError as error:
         print(f"owners: {error}", file=sys.stderr)
         return 2

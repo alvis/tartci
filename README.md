@@ -145,15 +145,12 @@ only organization owners create the organization webhook the pool listens on.
        runs-on: [self-hosted, linux-x64]   # or linux-a64, macos-a64
    ```
 
-The service reads `owners.toml` only when it starts. After editing it, check it
-with `./tartci owners dry-run`, then restart the service:
-
-```bash
-launchctl kickstart -k gui/$(id -u)/com.danielraffel.tartci.owners
-```
-
-A restart does not check the config first, and a config that fails to parse
-makes the service exit and retry every 30 seconds. Logs are in
+After editing `owners.toml`, check it with `./tartci owners dry-run`, then
+apply it to the running service with `./tartci owners reload`. Running jobs
+keep running. Do not restart the service for a config change: a restart
+stops every running job. The few keys that do need a restart, and the
+restart procedure, are in
+[Changing the config](docs/owner-pool.md#changing-the-config). Logs are in
 `~/Library/Logs/tartci/owners.{out,err}.log`. The
 [owner-wide runner pool guide](docs/owner-pool.md) covers each step in depth,
 the host's resource budget, security, and removal.
