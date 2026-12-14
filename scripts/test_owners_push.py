@@ -612,7 +612,8 @@ class SupervisorTests(PushHarness):
         started = self.clock.now
         self.api.hooks = {
             50: forwarder_hook(50, started - 86400),  # an older leftover: not this start's
-            51: forwarder_hook(51, started + 1),  # this start's
+            51: forwarder_hook(51, started - 9),  # this start's, with the host clock 9 s ahead of GitHub
+            55: forwarder_hook(55, started + op.PING_TIMEOUT_SECONDS + 15),  # created after it came up
             52: forwarder_hook(52, started + 1, events=("push",)),  # someone else's, other events
             53: forwarder_hook(53, started + 1, name="web"),
             54: forwarder_hook(54, started + 1, url="https://example.com/hook"),
@@ -644,12 +645,14 @@ class SupervisorTests(PushHarness):
         self.assertEqual(self.api.deleted, [61])
 
     def test_several_or_no_matching_hooks_record_nothing(self) -> None:
-        for hooks in ({}, {71: forwarder_hook(71, 1001.0), 72: forwarder_hook(72, 1002.0)}):
-            with self.subTest(hooks=sorted(hooks)):
+        for offsets in ((), (1.0, 2.0)):  # seconds after the start: none, or two in the window
+            with self.subTest(offsets=offsets):
                 self.api = FakeApi()
-                self.api.hooks = dict(hooks)
                 sup = self.supervisor(owners=[])
                 sup.poll()
+                started = self.clock.now
+                self.api.hooks = {70 + i: forwarder_hook(70 + i, started + offset)
+                                  for i, offset in enumerate(offsets)}
                 self.clock.now += op.PING_TIMEOUT_SECONDS
                 sup.poll()
                 self.assertIsNone(sup.forwarders[self.SOLO].hook_id)

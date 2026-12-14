@@ -997,7 +997,8 @@ class Supervisor:
 
     def _delete_stale(self, fwd: Forwarder) -> None:
         """After ~60 s of "Hook already exists": delete the conflicting hook ONLY when it is one this
-        pool recorded (from a ping) for this target and GitHub still names it `cli`. A hook this pool
+        pool recorded for this target (from its ping, or the one hook created at its start: see
+        `_discover_hook`) and GitHub still names it `cli`. A hook this pool
         never saw (someone's own `gh webhook forward`) is never touched: the target stays backing off."""
         recorded = list(reversed(self.hooks.get(fwd.target.key, [])))
         if not recorded:

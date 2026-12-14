@@ -555,7 +555,7 @@ retry after a failed scan are listed. A `hinted jobs` line, once there has
 been one, shows the hints still pending per repository and how the others
 were settled (`listed`, `taken`, `gone`, `expired`, `dropped`). The other fields are its uptime, unplanned
 restarts, planned rotations, pid,
-the hook id from its `ping`, its last event and last catch-up, and its last
+the hook id from its `ping` (or, without one, the one hook created at its start), its last event and last catch-up, and its last
 error. Every value shown is masked: anything shaped like a `gh` token
 (`gh[opsu]_…`) prints as `gh*_***`.
 
