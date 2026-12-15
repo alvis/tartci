@@ -3,6 +3,7 @@
 (see docs/owner-pool.md, "Service" and "Security: pinned, no self-update").
 
     tartci owners install [--rev REV] [--config PATH] [--dry-run]
+    tartci owners restart [--force]
     tartci owners uninstall [--purge]
 
 What `install` does, in order (and what `--dry-run` only prints):
@@ -23,6 +24,10 @@ What `install` does, in order (and what `--dry-run` only prints):
      job's state.
   5. Only after a successful bootstrap are older exports pruned, and never the one the installed
      plist runs: an install that fails part way leaves every export the loaded agent may run.
+
+`restart` boots the job out the same way, stops any forwarder it left, and bootstraps the plist
+already installed: same pinned commit, nothing exported or pruned. It refuses (exit 3) while a
+job runs, unless `--force`.
 
 `uninstall` boots the job out (SIGTERM; waits for the dispatcher to exit), checks that no
 `tartci-owners-*` process or VM is left (it reports them and never deletes a VM itself), and
@@ -53,6 +58,7 @@ from render_launchd_template import replace_strings
 LABEL = "com.danielraffel.tartci.owners"
 TEMPLATE_RELATIVE = os.path.join("launchd", f"{LABEL}.plist.template")
 KEEP_EXPORTS = 2  # the installed commit and the one it replaced
+RESTART_BUSY_EXIT = 3  # `restart` without --force while a job runs (like `tartci launchd reload`)
 SYSTEM_PATH_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 OPTIONAL_TOOLS = ("sshpass", "jq", "gtimeout")  # the lanes use them when present
 # launchd waits ExitTimeOut (the template's) before SIGKILL; wait for the job to be gone a bit longer.
@@ -484,6 +490,68 @@ def install(layout: Layout, checkout: str, config_path: str, rev: str, dry_run: 
     if info.get("state") != "running":
         raise ServiceError(f"{LABEL} loaded but is not running ({summary}); see the logs above")
     log(f"installed commit {sha[:12]}; `tartci owners status` shows it")
+    return 0
+
+
+# ------------------------------------------------------------------------------------ restart
+
+
+def running_children(layout: Layout, alive: Callable[..., bool] = od.pid_alive) -> List[str]:
+    """The children the live dispatcher reports (`name (repo)`), or [] when no dispatcher runs: its
+    status file says running and its pid is alive and started when the file says."""
+    snap = od.read_json(os.path.join(layout.root, "state", "dispatcher.json"))
+    if not (isinstance(snap, dict) and snap.get("running")
+            and alive(snap.get("pid"), str(snap.get("pid_started") or ""))):
+        return []
+    return [f"{child.get('name')} ({child.get('repo')})" for child in snap.get("children") or []
+            if isinstance(child, dict)]
+
+
+def restart(layout: Layout, force: bool = False, *, run: Runner = subprocess.run, uid: Optional[int] = None,
+            sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
+            log: Callable[[str], None] = _log, alive: Callable[..., bool] = od.pid_alive) -> int:
+    """Stop the installed agent and start it again on the commit its plist already pins. Nothing is
+    exported, re-rendered or pruned: the plist on disk is loaded again as it is.
+
+    A restart stops every child (each deletes its VM and its job fails), so it refuses (exit 3) while
+    the dispatcher reports one, unless `force`. Forwarders a dispatcher could not stop are stopped by
+    recorded pid and start time before the new one starts, so their hooks go before it creates its own."""
+    uid = os.getuid() if uid is None else uid
+    if uid == 0:
+        raise ServiceError("run `tartci owners restart` as the user that owns the pool, not as root")
+    if not os.path.isfile(layout.plist):
+        raise ServiceError(f"{LABEL} is not installed ({layout.plist} is missing): run `tartci owners install`")
+    pinned = plist_commit(layout)
+    if pinned is None:
+        raise ServiceError(f"{layout.plist} does not run an export this pool can read: run `tartci owners install` "
+                           "to pin a commit again")
+    children = running_children(layout, alive)
+    if children and not force:
+        raise ServiceError(f"{len(children)} job(s) are running ({', '.join(children[:3])}"
+                           f"{', ...' if len(children) > 3 else ''}); a restart fails them. Drain first "
+                           "(`tartci pool drain`, wait for \"children: 0\"), or pass --force to fail them now",
+                           code=RESTART_BUSY_EXIT)
+    if children:
+        log(f"note     --force: stopping {len(children)} running child(ren); their jobs fail and can be re-run")
+    launchd = Launchd(uid, run=run, sleep=sleep, clock=clock)
+    was_loaded = launchd.info() is not None
+    if not launchd.bootout(log):
+        raise ServiceError(f"{LABEL} is still loaded after {UNLOAD_WAIT_SECONDS:.0f} s; not starting a second one. "
+                           f"See `launchctl print {launchd.target}`")
+    log(f"launchd  {LABEL}: {'stopped' if was_loaded else 'was not loaded'}")
+    import owners_push  # noqa: PLC0415
+
+    for entry in owners_push.stop_recorded(layout.root, log=log):
+        log(f"forwarder stopped a leftover: {entry}")
+    launchd.bootstrap(layout.plist, log)
+    info = launchd.wait_running()
+    if info is None:
+        raise ServiceError(f"{LABEL} is not loaded after bootstrap; see `launchctl print {launchd.target}`")
+    summary = ", ".join(f"{key}={value}" for key, value in info.items())
+    log(f"launchd  {launchd.target}: {summary}")
+    if info.get("state") != "running":
+        raise ServiceError(f"{LABEL} loaded but is not running ({summary}); see {layout.log_dir}/owners.out.log")
+    log(f"restarted commit {pinned[:12]}; `tartci owners status` shows it")
     return 0
 
 

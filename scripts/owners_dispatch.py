@@ -7,6 +7,7 @@ owners on one host (see docs/owner-pool.md).
     tartci owners status    repositories, children, rate headroom, commit, service
     tartci owners reload    make the running dispatcher re-read owners.toml (SIGHUP); children keep running
     tartci owners install   export a commit and load the LaunchAgent that runs `run` (scripts/owners_service.py)
+    tartci owners restart   stop and start that agent on its pinned commit; refuses while a job runs unless --force
     tartci owners uninstall unload and remove it; keep goldens and config
 
 The dispatcher decides *which repository and lane needs a runner next*. Everything
@@ -3743,13 +3744,15 @@ def cmd_reload(args: argparse.Namespace, sleep: Callable[[float], None] = time.s
 
 
 def cmd_service(args: argparse.Namespace) -> int:
-    """install / uninstall (scripts/owners_service.py, imported here so `run` never loads it)."""
+    """install / restart / uninstall (scripts/owners_service.py, imported here so `run` never loads it)."""
     import owners_service as svc  # noqa: PLC0415
 
     layout = svc.Layout(home=os.path.expanduser("~"), root=os.path.abspath(args.root))
     try:
         if args.command == "install":
             return svc.install(layout, tartci_root_dir(), args.config, args.rev, args.dry_run)
+        if args.command == "restart":
+            return svc.restart(layout, args.force)
         return svc.uninstall(layout, args.purge)
     except svc.ServiceError as error:
         print(f"owners {args.command}: {error}", file=sys.stderr)
@@ -3775,12 +3778,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     install.add_argument("--rev", default="HEAD",
                          help="commit to pin and run (default HEAD of this checkout: under jj, the parent of the working copy)")
     install.add_argument("--dry-run", action="store_true", help="print the plist and the actions; change nothing")
+    restart = sub.add_parser("restart", help="stop the installed agent and start it again on its pinned commit; "
+                             "refuses while a job runs")
+    restart.add_argument("--force", action="store_true",
+                         help="restart even while jobs run: every running job fails (it can be re-run)")
     uninstall = sub.add_parser("uninstall", help="unload the agent, remove its plist, check that no pool VM is left")
     uninstall.add_argument("--purge", action="store_true",
                            help="also remove the pool's exports, state, logs and cache (never goldens, the config or the VM key)")
     args = parser.parse_args(argv)
     try:
-        if args.command in ("install", "uninstall"):
+        if args.command in ("install", "restart", "uninstall"):
             return cmd_service(args)
         return {"run": cmd_run, "dry-run": cmd_dry_run, "status": cmd_status,
                 "reload": cmd_reload}[args.command](args)
