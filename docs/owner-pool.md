@@ -244,6 +244,7 @@ tartci owners dry-run     # print what would be served, start nothing
 tartci owners status      # repositories, children, headroom, pinned commit
 tartci owners reload      # re-read owners.toml in place; running jobs are kept
 tartci owners install     # pin a commit, write and load the LaunchAgent
+tartci owners restart     # stop and start the agent on its pinned commit; refuses while a job runs
 tartci owners uninstall   # unload and remove it; keep goldens and config
 ```
 
@@ -800,7 +801,7 @@ restart as below). [Commands](agents/commands.md) has every case.
 **When a restart is needed.** A change to a restart-only key, a new tartci
 commit (`install`), and a dispatcher started from a commit older than
 `reload` all need a restart. A restart of any kind
-(`install`, `uninstall`, `tartci launchd reload`, `launchctl kickstart -k`,
+(`install`, `restart`, `uninstall`, `tartci launchd reload`, `launchctl kickstart -k`,
 `launchctl bootout`, a signal) sends the dispatcher SIGTERM. It then stops
 every child, each child deletes its VM, and every job in flight fails.
 `reload` never signals a dispatcher that predates it, because SIGHUP would
@@ -810,16 +811,21 @@ stop that process the same way. Restart only once the pool is idle:
 ./tartci owners dry-run                                   # 1. the new config is valid (exit 2 if not)
 ./tartci pool drain                                       # 2. admit no new child; running jobs continue
 ./tartci owners status                                    # 3. repeat until it shows "children: 0"
-./tartci launchd reload com.danielraffel.tartci.owners    # 4. restart; refuses (exit 3) while a job runs
+./tartci owners restart                                   # 4. restart; refuses (exit 3) while a job runs
 ./tartci pool undrain                                     # 5. admit again
 ```
 
 For a new commit, run `./tartci owners install` from the reviewed checkout
 in step 4 instead. Jobs that queue during the drain wait on GitHub and are
 picked up after step 5: the restarted dispatcher lists every owner and each
-forwarder's catch-up scans its repositories. Never pass `--force` or
-`--allow-mid-job` to `launchd reload`, and never `kickstart -k` the agent,
-to save the wait: either one fails every running job.
+forwarder's catch-up scans its repositories. `restart` stops the agent,
+stops any forwarder a dispatcher left (by recorded pid and start time, so
+its hook goes first) and loads the installed plist again: the same pinned
+commit, nothing exported. Never pass `--force` to `restart` or `launchd
+reload` (or `--allow-mid-job`), and never `kickstart -k` the agent, to save
+the wait: each one fails every running job. `restart --force` is for a pool
+that is broken anyway, such as a forwarder stuck backing off, when the
+running jobs are worth less than getting it back now.
 
 ## Golden toolset
 

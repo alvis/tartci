@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for `tartci owners install|uninstall` (scripts/owners_service.py) and the LaunchAgent
+"""Tests for `tartci owners install|restart|uninstall` (scripts/owners_service.py) and the LaunchAgent
 template. git is real (a throwaway repository); launchctl, gh, tart, plutil and ps are faked, so
 nothing is loaded, exported outside a temp dir, or sent to GitHub."""
 from __future__ import annotations
@@ -922,6 +922,149 @@ class UninstallTests(ServiceCase):
             self.assertIsNone(svc.VM_LEFTOVER.match(name), name)
         for name in ("tartci-owners-m123451-4242-1", "linux-ephr-4343-2"):
             self.assertTrue(svc.VM_LEFTOVER.match(name), name)
+
+
+class RestartTests(ServiceCase):
+    def restart(self, force: bool = False, alive: bool = True) -> int:
+        return svc.restart(self.layout, force, run=self.system, uid=501, sleep=self.sleep, clock=lambda: self.now,
+                           log=self.lines.append, alive=lambda *a, **k: alive)
+
+    def record_dispatcher(self, children: List[Dict[str, Any]], running: bool = True) -> None:
+        state = os.path.join(self.layout.root, "state")
+        os.makedirs(state, exist_ok=True)
+        Path(state, "dispatcher.json").write_text(json.dumps(
+            {"running": running, "pid": 4242, "pid_started": "Mon Dec 15 08:27:00 2026", "children": children}))
+
+    def test_restart_boots_out_and_bootstraps_the_installed_plist_on_its_pinned_commit(self) -> None:
+        sha = self.git("rev-parse", "HEAD")
+        self.install()
+        plist = Path(self.layout.plist).read_bytes()
+        self.commit_files({"README.md": "two\n"}, "second")  # a newer HEAD is never what restart runs
+        self.system.calls.clear()
+        self.assertEqual(self.restart(), 0)
+        self.assertEqual(self.system.launchctl_calls(),
+                         [["bootout", "gui/501/" + svc.LABEL], ["bootstrap", "gui/501", self.layout.plist],
+                          ["kickstart", "gui/501/" + svc.LABEL]])
+        self.assertTrue(self.system.loaded)
+        self.assertEqual(Path(self.layout.plist).read_bytes(), plist)
+        self.assertEqual(svc.installed_commit(self.layout), sha)
+        self.assertFalse(any(call[0] == "git" for call in self.system.calls))  # nothing exported
+        self.assertIn(f"restarted commit {sha[:12]}", self.out())
+
+    def test_restart_refuses_while_a_job_runs_and_touches_nothing(self) -> None:
+        self.install()
+        self.record_dispatcher([{"name": "tartci-owners-a1-1-1", "repo": "org1/core"}])
+        self.system.calls.clear()
+        with self.assertRaises(svc.ServiceError) as caught:
+            self.restart()
+        self.assertEqual(caught.exception.code, svc.RESTART_BUSY_EXIT)
+        self.assertIn("tartci-owners-a1-1-1 (org1/core)", str(caught.exception))
+        self.assertIn("--force", str(caught.exception))
+        self.assertEqual(self.system.launchctl_calls(), [])
+        self.assertTrue(self.system.loaded)
+
+    def test_force_restarts_while_a_job_runs_and_says_the_jobs_fail(self) -> None:
+        self.install()
+        self.record_dispatcher([{"name": "tartci-owners-a1-1-1", "repo": "org1/core"},
+                                {"name": "tartci-owners-a1-1-2", "repo": "org1/ui"}])
+        self.assertEqual(self.restart(force=True), 0)
+        self.assertIn("--force: stopping 2 running child(ren)", self.out())
+        self.assertIn(["bootout", "gui/501/" + svc.LABEL], self.system.launchctl_calls())
+
+    def test_children_of_a_dispatcher_that_is_gone_do_not_block_a_restart(self) -> None:
+        self.install()
+        self.record_dispatcher([{"name": "tartci-owners-a1-1-1", "repo": "org1/core"}])
+        self.assertEqual(self.restart(alive=False), 0)  # recorded pid dead or reused
+        self.record_dispatcher([{"name": "tartci-owners-a1-1-1", "repo": "org1/core"}], running=False)
+        self.assertEqual(self.restart(), 0)  # it recorded a clean exit
+
+    def test_restart_stops_forwarders_a_dispatcher_left_before_starting_again(self) -> None:
+        import owners_push  # noqa: PLC0415
+        self.install()
+        order: List[str] = []
+        orig = self.system.launchctl
+
+        def launchctl(args: List[str]) -> Any:
+            if args[0] in ("bootout", "bootstrap"):
+                order.append(args[0])
+            return orig(args)
+
+        def stop_recorded(root: str, log: Any = None) -> List[str]:
+            order.append("stop_recorded")
+            return ["org org1 (pid 4001)"]
+
+        self.system.launchctl = launchctl  # type: ignore[assignment]
+        with mock.patch.object(owners_push, "stop_recorded", stop_recorded):
+            self.assertEqual(self.restart(), 0)
+        self.assertEqual(order, ["bootout", "stop_recorded", "bootstrap"])
+        self.assertIn("forwarder stopped a leftover: org org1 (pid 4001)", self.out())
+
+    def test_restart_of_an_agent_that_was_not_loaded_starts_it(self) -> None:
+        self.install()
+        self.system.loaded = False
+        self.assertEqual(self.restart(), 0)
+        self.assertIn("was not loaded", self.out())
+        self.assertTrue(self.system.loaded)
+
+    def test_restart_without_an_install_refuses(self) -> None:
+        with self.assertRaises(svc.ServiceError) as caught:
+            self.restart()
+        self.assertIn("tartci owners install", str(caught.exception))
+        self.assertEqual(self.system.calls, [])
+
+    def test_restart_refuses_a_plist_that_runs_no_readable_export(self) -> None:
+        self.install()
+        Path(self.layout.plist).write_bytes(plistlib.dumps({"Label": svc.LABEL, "ProgramArguments": ["/bin/true"]}))
+        self.system.calls.clear()
+        with self.assertRaises(svc.ServiceError):
+            self.restart()
+        self.assertEqual(self.system.launchctl_calls(), [])
+
+    def test_a_job_that_never_leaves_is_not_started_twice(self) -> None:
+        self.install()
+        orig = self.system.launchctl
+        self.system.launchctl = lambda args: proc(0) if args[0] == "bootout" else orig(args)  # type: ignore[assignment]
+        self.system.calls.clear()
+        with self.assertRaises(svc.ServiceError) as caught:
+            self.restart()
+        self.assertIn("not starting a second one", str(caught.exception))
+        self.assertNotIn("bootstrap", [call[0] for call in self.system.launchctl_calls()])
+
+    def test_a_failed_bootstrap_is_reported(self) -> None:
+        self.install()
+        orig = self.system.launchctl
+        self.system.launchctl = lambda args: proc(5, "", "Bootstrap failed: 5") if args[0] == "bootstrap" else orig(args)  # type: ignore[assignment]
+        with self.assertRaises(svc.ServiceError) as caught:
+            self.restart()
+        self.assertIn("bootstrap", str(caught.exception))
+
+    def test_an_agent_that_loads_but_does_not_run_is_an_error(self) -> None:
+        self.install()
+        self.system.running = False
+        with self.assertRaises(svc.ServiceError) as caught:
+            self.restart()
+        self.assertIn("not running", str(caught.exception))
+        self.assertNotIn("restarted commit", self.out())
+
+    def test_as_root_it_refuses(self) -> None:
+        self.install()
+        with self.assertRaises(svc.ServiceError):
+            svc.restart(self.layout, run=self.system, uid=0, log=self.lines.append)
+
+    def test_cli_parses_restart_and_force(self) -> None:
+        seen: List[Any] = []
+        with mock.patch.object(svc, "restart", lambda layout, force: seen.append(force) or 0):
+            self.assertEqual(od.main(["--root", self.layout.root, "restart"]), 0)
+            self.assertEqual(od.main(["--root", self.layout.root, "restart", "--force"]), 0)
+        self.assertEqual(seen, [False, True])
+
+    def test_cli_exits_3_and_prints_why_while_a_job_runs(self) -> None:
+        def busy(layout: Any, force: bool) -> int:
+            raise svc.ServiceError("1 job(s) are running", code=svc.RESTART_BUSY_EXIT)
+
+        with mock.patch.object(svc, "restart", busy), mock.patch("sys.stderr") as err:
+            self.assertEqual(od.main(["--root", self.layout.root, "restart"]), 3)
+        self.assertIn("owners restart: 1 job(s) are running", "".join(c.args[0] for c in err.write.call_args_list))
 
 
 class StatusTests(ServiceCase):
