@@ -543,6 +543,10 @@ repository per scan, most of them 304s.
       last error: rc=1: HTTP 422: Validation Failed (...) Hook already exists on this repository
 ```
 
+When tartci's own admission is closed, a `NOT STARTING JOBS:` line near the top
+says why and what to run ([gotchas](gotchas.md#the-owner-pool-runs-but-starts-no-jobs-2026-12-22));
+jobs that arrive meanwhile wait in the backlog.
+
 A forwarder's state is `checking` (its owner's account type is being read),
 `starting` (waiting for its `ping`), `up` (with the time to its next
 rotation), `rotating` (a planned restart, back in 5 s), `backing-off` (with

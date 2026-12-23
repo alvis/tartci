@@ -73,6 +73,21 @@ class NetworkProfileTests(unittest.TestCase):
         self._disabled.start()
         self.addCleanup(self._disabled.stop)
 
+    def test_admission_lock_records_its_boot_session_and_releases(self) -> None:
+        lock = Path(self._pool_lock_dir.name) / "pool-transition.lock"
+        with mock.patch.object(network.pool_lock, "boot_session", return_value="boot-a"):
+            with network.admission_lock(lock):
+                self.assertEqual(os.readlink(lock / "boot"), "boot-a")
+        self.assertFalse(lock.exists())
+
+    def test_admission_lock_is_held_and_released_when_its_boot_session_cannot_be_recorded(self) -> None:
+        lock = Path(self._pool_lock_dir.name) / "pool-transition.lock"
+        with mock.patch.object(network.pool_lock, "boot_session", return_value="boot-a"), \
+                mock.patch.object(Path, "symlink_to", side_effect=OSError("no symlinks")):
+            with network.admission_lock(lock):
+                self.assertTrue((lock / "pid").exists())
+        self.assertFalse(lock.exists())
+
     def test_stock_python_fallback_keeps_absent_profile_noop(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(network, "tomllib", None):
             root = Path(td)

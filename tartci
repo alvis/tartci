@@ -1262,7 +1262,7 @@ EOF
         || { echo "refusing lock repair: running Tart VM evidence is active or unavailable" >&2; return 5; }
       tartci_pool_lock_identity_matches "$TARTCI_POOL_TRANSITION_LOCK" "$lock_identity" "$owner" "$owner_start" "$boot_id" \
         || { echo "refusing lock repair: lock identity changed or could not be observed" >&2; return 5; }
-      rm -f "$TARTCI_POOL_TRANSITION_LOCK/pid" 2>/dev/null || true
+      rm -f "$TARTCI_POOL_TRANSITION_LOCK/pid" "$TARTCI_POOL_TRANSITION_LOCK/boot" 2>/dev/null || true
       rmdir "$TARTCI_POOL_TRANSITION_LOCK" 2>/dev/null || true
       [ ! -d "$TARTCI_POOL_TRANSITION_LOCK" ] \
         || { echo "lock repair failed: $TARTCI_POOL_TRANSITION_LOCK remains" >&2; return 5; }

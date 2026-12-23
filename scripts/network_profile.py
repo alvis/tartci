@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pool_lock
+
 try:
     import tomllib
 except ModuleNotFoundError:  # stock macOS Python is 3.9
@@ -335,6 +337,7 @@ def admission_lock(lock_path: Path, already_held: bool = False, timeout_seconds:
         yield
         return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    boot = pool_lock.boot_session()
     deadline = time.monotonic() + timeout_seconds
     while True:
         try:
@@ -344,14 +347,20 @@ def admission_lock(lock_path: Path, already_held: bool = False, timeout_seconds:
             if time.monotonic() >= deadline:
                 raise TransitionBusy(f"pool transition busy: {lock_path}")
             time.sleep(0.1)
-    pid_path = lock_path / "pid"
+    pid_path = lock_path / pool_lock.PID_FILE
+    boot_path = lock_path / pool_lock.BOOT_FILE
     try:
         pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        if boot:
+            with contextlib.suppress(OSError):  # without it only the automatic recovery is lost
+                boot_path.symlink_to(boot)
         yield
     finally:
         try:
             if pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_path.unlink()
+                if boot_path.is_symlink():
+                    boot_path.unlink()
                 lock_path.rmdir()
         except OSError:
             pass

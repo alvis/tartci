@@ -26,6 +26,7 @@ A git checkout of this repository is not what a host's supervisors run.
 | `self-update.toml` | self-update settings (`[launcher] auto_apply = false` requires the manual launcher ack) |
 | `native-build-participation` | `1` participating, `0` opted out (`TARTCI_POOL_PARTICIPATION_FILE`) |
 | `pool-state` | `on`, `draining` or `off` (`TARTCI_POOL_STATE_FILE`) |
+| `pool-transition.lock/` | held while the pool changes state or a runner mints its JIT config: its owner's `pid`, and `boot`, a symlink whose text is the boot session it was taken in (`TARTCI_POOL_TRANSITION_LOCK`). While it exists nothing is admitted. `pool-transition.lock.recovery` beside it only serializes its recovery |
 | `macos-vm-cap` | live macOS guest cap, clamped to 1 to 2 (`TARTCI_MACOS_CAP_FILE`) |
 | `macos-vm-reservations/` | per-boot macOS slot reservations (`TARTCI_MACOS_RESV_DIR`) |
 

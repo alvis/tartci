@@ -191,6 +191,52 @@ class TransitionLockHandoffTests(unittest.TestCase):
                     lock.unlink()
                     lock.mkdir()
 
+    def test_release_removes_a_lock_that_records_its_boot_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = Path(td) / "transition.lock"
+            proc = _bash(
+                f"source {LIB}; tartci_pool_boot_session() {{ echo boot-a; }}; tartci_pool_lock_acquire; "
+                "readlink \"$TARTCI_POOL_TRANSITION_LOCK/boot\"; tartci_pool_lock_release",
+                {"TARTCI_POOL_TRANSITION_LOCK": str(lock)},
+            )
+            self.assertEqual(proc.stdout.strip(), "boot-a", proc.stderr)
+            self.assertFalse(lock.exists())
+
+    def test_an_unreadable_boot_session_still_acquires_and_records_none(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = Path(td) / "transition.lock"
+            proc = _bash(
+                f"source {LIB}; tartci_pool_boot_session() {{ return 1; }}; tartci_pool_lock_acquire; echo rc=$?; "
+                "ls \"$TARTCI_POOL_TRANSITION_LOCK\"; tartci_pool_lock_release",
+                {"TARTCI_POOL_TRANSITION_LOCK": str(lock)},
+            )
+            self.assertEqual(proc.stdout.split(), ["rc=0", "pid"], proc.stderr)
+            self.assertFalse(lock.exists())
+
+    def test_repair_lock_removes_an_orphan_that_records_its_boot_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = Path(td) / "transition.lock"
+            lock.mkdir()
+            (lock / "pid").write_text("99999999\n")
+            (lock / "boot").symlink_to("boot-a")
+            (Path(td) / "participation").write_text("0\n")
+            (Path(td) / "state").write_text("off\n")
+            idle = Path(td) / "idle-ps"
+            idle.write_text("#!/bin/sh\nprintf '%s\\n' unrelated-daemon\n")
+            idle.chmod(0o755)
+            tart = Path(td) / "tart"
+            tart.write_text("#!/bin/sh\necho '[]'\n")
+            tart.chmod(0o755)
+            proc = subprocess.run(
+                [str(ROOT / "tartci"), "pool", "repair-lock"], text=True, capture_output=True, check=False,
+                env={**os.environ, "HOME": td, "PATH": f"{td}:{os.environ['PATH']}",
+                     "TARTCI_POOL_TRANSITION_LOCK": str(lock), "TARTCI_POOL_PS_BIN": str(idle),
+                     "TARTCI_POOL_PARTICIPATION_FILE": str(Path(td) / "participation"),
+                     "TARTCI_POOL_STATE_FILE": str(Path(td) / "state")},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(lock.exists())
+
     def test_lock_absence_probe_refuses_files_directories_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lock = Path(td) / "transition.lock"
