@@ -227,6 +227,25 @@ class ConfigTests(unittest.TestCase):
                 od.main(["--root", root, "status"])
             self.assertNotIn("child VM size", out.getvalue())
 
+    def test_status_says_why_a_running_dispatcher_starts_no_jobs(self) -> None:
+        def status(snapshot: Dict[str, Any]) -> str:
+            with tempfile.TemporaryDirectory() as root:
+                os.makedirs(os.path.join(root, "state"))
+                with open(os.path.join(root, "state", "dispatcher.json"), "w", encoding="utf-8") as handle:
+                    json.dump(dict({"pid": os.getpid(), "running": True}, **snapshot), handle)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    od.main(["--root", root, "status"])
+                return out.getvalue()
+
+        blocked = {"kind": "orphaned", "detail": "the lock is orphaned"}
+        self.assertIn("NOT STARTING JOBS: the lock is orphaned", status({"admission_blocked": blocked}))
+        routine = status({"admission_blocked": {"kind": "owned", "detail": "a transition is running"}})
+        self.assertIn("a transition is running", routine)
+        self.assertNotIn("NOT STARTING JOBS", routine)
+        self.assertNotIn("NOT STARTING JOBS", status({"admission_blocked": None}))
+        self.assertNotIn("NOT STARTING JOBS", status({}))  # written by an older dispatcher
+
     def test_vm_size_line_names_configured_and_lane_default_sizes(self) -> None:
         self.assertEqual(od.format_vm_size(od.parse_config({"owners": ["x"]}).vm_size_view()),
                          "child VM size: macos cores=host profile mem_mb=derived from cores "
@@ -725,10 +744,14 @@ class SchedulerHarness(unittest.TestCase):
         routes.setdefault("user", {"login": "me"})
         routes.setdefault("orgs/org1/repos?type=private", [repo_json("org1/a")])
         routes.setdefault(fork_route("org1/a"), FORK_OFF)
-        return od.Dispatcher(config, self.root, "/opt/tartci", client, sched, od.Scanner(client),
+        disp = od.Dispatcher(config, self.root, "/opt/tartci", client, sched, od.Scanner(client),
                              od.Directory(client, config), clock=lambda: self.now, sleep=self.fake_sleep,
                              tart=tart or (lambda argv: "[]"), alive=alive or (lambda pid, started="": False),
                              born=lambda vm: None, push=FakePush(op.targets_for(config)))
+        # Never this host's own pool: its state and its transition lock.
+        disp.why_closed = lambda: od.AdmissionBlock("owned", "a transition is running")
+        disp.recover_lock = lambda: None
+        return disp
 
     def launch(self, sched: od.Scheduler, jobs: List[od.QueuedJob]) -> List[od.Child]:
         return [sched.start(repo, lane) for repo, lane in sched.plan(jobs, self.now)]
@@ -2309,6 +2332,33 @@ class RunLoopTests(SchedulerHarness):
         self.hooks[1] = lambda: disp.request_stop(signal.SIGTERM)
         self.assertEqual(disp.run(), 128 + signal.SIGTERM)
 
+    def test_startup_recovers_the_pool_lock_and_a_failing_recovery_does_not_stop_it(self) -> None:
+        disp = self.disp(scan_routes("org1/a", [], {}))
+        recovered: List[str] = []
+        disp.recover_lock = lambda: recovered.append("x") or "4242"
+        with mock.patch.object(od, "log_line") as log:
+            disp.startup()
+        self.assertEqual(recovered, ["x"])
+        self.assertTrue(any("4242" in call.args[0] for call in log.call_args_list))
+
+        def broken() -> Optional[str]:
+            raise OSError("no such volume")
+
+        disp.recover_lock = broken
+        disp.startup()
+        self.assertEqual(disp.tick_errors, 1)
+
+    def test_startup_records_and_logs_an_admission_that_is_already_blocked(self) -> None:
+        disp = self.disp(scan_routes("org1/a", [], {}))
+        disp.sched.admission = lambda: False
+        disp.why_closed = lambda: od.AdmissionBlock("orphaned", "the lock is orphaned")
+        with mock.patch.object(od, "log_line") as log:
+            disp.startup()
+        self.assertTrue(any("the lock is orphaned" in call.args[0] for call in log.call_args_list))
+        snapshot = disp.snapshot()
+        self.assertEqual(snapshot["admission_blocked"], {"kind": "orphaned", "detail": "the lock is orphaned"})
+        self.assertIs(snapshot["admitting"], False)
+
     def test_restart_adopts_a_live_child_and_never_exceeds_max_jobs(self) -> None:
         name = "tartci-owners-a111111"
         directory = Path(self.root, "state", name)
@@ -2332,6 +2382,79 @@ class RunLoopTests(SchedulerHarness):
 
 
 class AdmissionGateTests(unittest.TestCase):
+    def blocked(self, td: str, participation: str = "1", state: str = "on") -> Optional[od.AdmissionBlock]:
+        """`admission_block` through the real pool.lib.sh, on a pool that lives in `td`."""
+        (Path(td) / "participation").write_text(participation)
+        (Path(td) / "state").write_text(state)
+        env = {"HOME": td, "TARTCI_POOL_TRANSITION_LOCK": str(Path(td) / "lock"),
+               "TARTCI_POOL_PARTICIPATION_FILE": str(Path(td) / "participation"),
+               "TARTCI_POOL_STATE_FILE": str(Path(td) / "state")}
+        with mock.patch.dict(os.environ, env):
+            return od.admission_block(str(Path(od.__file__).resolve().parents[1]))
+
+    def lock(self, td: str, pid: str) -> Path:
+        lock = Path(td) / "lock"
+        lock.mkdir()
+        (lock / "pid").write_text(pid)
+        return lock
+
+    def test_the_configured_lock_is_recovered_only_when_an_earlier_boot_left_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = self.lock(td, "4242")
+            with mock.patch.dict(os.environ, {"TARTCI_POOL_TRANSITION_LOCK": str(lock)}):
+                self.assertIsNone(od.recover_pool_lock())
+                (lock / "boot").symlink_to("an-earlier-boot")
+                self.assertEqual(od.recover_pool_lock(), "4242")
+            self.assertFalse(lock.exists())
+
+    def test_block_is_none_while_admission_is_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(self.blocked(td))
+
+    def test_block_names_a_closed_pool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            block = self.blocked(td, participation="0", state="draining")
+        assert block is not None
+        self.assertEqual(block.kind, "pool")
+        self.assertIn("draining", block.detail)
+
+    def test_block_names_an_orphaned_lock_and_its_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = self.lock(td, "99999999")
+            block = self.blocked(td)
+        assert block is not None
+        self.assertEqual(block.kind, "orphaned")
+        for part in (str(lock), "99999999", "pool off", "pool repair-lock", "pool on"):
+            self.assertIn(part, block.detail)
+
+    def test_block_tells_a_running_transition_from_one_held_too_long(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = self.lock(td, str(os.getpid()))
+            block = self.blocked(td)
+            assert block is not None
+            self.assertEqual(block.kind, "owned")
+            old = time.time() - od.LOCK_HELD_LONG_SECONDS - 60
+            os.utime(lock, (old, old))
+            block = self.blocked(td)
+        assert block is not None
+        self.assertEqual(block.kind, "held-long")
+
+    def test_block_reports_a_lock_without_an_owner_and_an_unreadable_pool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = self.lock(td, "")
+            block = self.blocked(td)
+            assert block is not None
+            self.assertEqual(block.kind, "owned")  # a new owner writes its pid just after taking the lock
+            # Older than the grace, or dated in the future because the clock was set back.
+            for age in (od.LOCK_PID_GRACE_SECONDS + 60, -3600):
+                os.utime(lock, (time.time() - age, time.time() - age))
+                block = self.blocked(td)
+                assert block is not None
+                self.assertEqual(block.kind, "invalid", age)
+        block = od.admission_block("/nonexistent/tartci")
+        assert block is not None
+        self.assertEqual(block.kind, "unknown")
+
     def test_runs_pool_functions_through_bash_and_fails_closed(self) -> None:
         seen: List[List[str]] = []
 

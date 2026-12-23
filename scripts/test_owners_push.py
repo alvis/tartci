@@ -1290,6 +1290,50 @@ class PushDispatcherTests(PushDispatcherHarness):
         self.ticks(disp, int(od.ADMISSION_RECHECK_SECONDS))
         self.assertEqual(len(self.spawned), 1)
 
+    def test_a_blocked_admission_is_logged_once_per_reason_and_when_it_ends(self) -> None:
+        disp, push, _gh = self.dispatcher(self.two_repos([job_json(5, ["linux-a64"])]))
+        disp.tick()
+        disp.sched.admission = lambda: False
+        block = od.AdmissionBlock("owned", "a transition is running")
+        disp.why_closed = lambda: block
+        push.pending.events.append(event("org1/a"))
+        minute = int(6 * od.ADMISSION_RECHECK_SECONDS)
+        with mock.patch.object(od, "log_line") as log:
+            def logged(text: str) -> int:
+                return sum(text in call.args[0] for call in log.call_args_list)
+
+            self.ticks(disp, minute)
+            self.assertEqual(disp.snapshot()["admission_blocked"]["kind"], "owned")
+            self.assertEqual(logged("a transition is running"), 0)  # every JIT mint takes the lock for seconds
+            block = od.AdmissionBlock("orphaned", "the lock is orphaned")
+            self.ticks(disp, minute)
+            self.assertEqual(logged("the lock is orphaned"), 1)
+            self.assertEqual(self.spawned, [])
+            disp.sched.admission = lambda: True
+            self.ticks(disp, minute)
+            self.assertEqual(logged("admission is open again"), 1)
+        self.assertIsNone(disp.snapshot()["admission_blocked"])
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_an_idle_dispatcher_notices_that_admission_closed(self) -> None:
+        disp, _push, gh = self.dispatcher(self.two_repos([]))
+        disp.tick()
+        disp.sched.admission = lambda: False
+        disp.why_closed = lambda: od.AdmissionBlock("pool", "the pool is off")
+        calls = len(gh.calls)
+        self.ticks(disp, int(od.ADMISSION_IDLE_CHECK_SECONDS) + 1)
+        self.assertIs(disp.snapshot()["admitting"], False)
+        self.assertEqual(gh.calls[calls:], [])
+
+    def test_a_recorded_block_clears_when_admission_reopens_with_no_job_waiting(self) -> None:
+        disp, _push, gh = self.dispatcher(self.two_repos([]))
+        disp.tick()
+        disp.admission_block = od.AdmissionBlock("pool", "the pool is off")
+        calls = len(gh.calls)
+        self.ticks(disp, int(od.ADMISSION_RECHECK_SECONDS) + 1)
+        self.assertIsNone(disp.admission_block)
+        self.assertEqual(gh.calls[calls:], [])
+
     def test_an_hour_with_live_children_and_no_events_makes_no_call(self) -> None:
         routes = self.two_repos([job_json(5, ["linux-a64"])])
         disp, push, gh = self.dispatcher(routes)

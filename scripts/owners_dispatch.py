@@ -44,6 +44,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import pool_lock
 import python_child
 
 # --------------------------------------------------------------------------- lanes
@@ -72,6 +73,9 @@ DISCOVERY_MIN_GAP_SECONDS = 60.0  # no two event-triggered discoveries closer th
 RETRY_MIN_SECONDS = 10.0  # a failed scan or listing is tried again after this, doubling...
 RETRY_MAX_SECONDS = 300.0  # ...up to this
 ADMISSION_RECHECK_SECONDS = 10.0  # closed admission with work waiting: a local re-check, no GitHub call
+ADMISSION_IDLE_CHECK_SECONDS = 60.0  # the same check with nothing waiting, so `status` stays true
+LOCK_PID_GRACE_SECONDS = 30.0  # a lock without a pid is being taken or released for this long, then invalid
+LOCK_HELD_LONG_SECONDS = 600.0  # a transition lock held longer than this is reported: a JIT mint takes seconds
 # Keys a config may no longer set, and why (exit 2: a silently ignored key would hide the change).
 REMOVED_KEYS = {
     "push": "push was removed: discovery is always push (webhook forwarders) and nothing is polled",
@@ -1001,6 +1005,51 @@ def pool_admission_open(tartci_root: str, run: Callable[..., Any] = subprocess.r
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0
+
+
+@dataclasses.dataclass(frozen=True)
+class AdmissionBlock:
+    """Why admission is closed. `kind`: `pool` (off or draining), `owned` (a transition is
+    running), `held-long`, `orphaned`, `invalid` or `unknown`; `detail` is for a person."""
+    kind: str
+    detail: str
+
+
+def admission_block(tartci_root: str, run: Callable[..., Any] = subprocess.run) -> Optional[AdmissionBlock]:
+    """Why `pool_admission_open` said no, or None when nothing blocks it (any more). Read-only."""
+    script = ('source "$1/providers/common/pool.lib.sh" || exit 1; '
+              'if tartci_pool_admission_open; then tartci_pool_lock_health_json; '
+              'else printf \'{"state":"pool","pool_state":"%s","participation":"%s"}\' '
+              '"$(tartci_pool_read_state)" "$(tartci_pool_read_participation)"; fi')
+    try:
+        proc = run(["bash", "-c", script, "owners-admission", tartci_root],
+                   capture_output=True, text=True, timeout=10)
+        report = json.loads(proc.stdout)
+        state = report["state"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        return AdmissionBlock("unknown", f"tartci's pool state could not be read ({type(error).__name__})")
+    if state == "absent":
+        return None
+    tartci = os.path.join(tartci_root, "tartci")
+    if state == "pool":
+        return AdmissionBlock("pool", f"the pool is {report['pool_state']} (participation "
+                                      f"{report['participation']}); `{tartci} pool on` reopens it")
+    lock, owner = report["path"], report["owner_pid"]
+    held = time.time() - (report["mtime_ns"] or 0) / 1e9
+    if state == "owned" or (state == "invalid" and 0 <= held < LOCK_PID_GRACE_SECONDS):
+        kind = "held-long" if held > LOCK_HELD_LONG_SECONDS else "owned"
+        return AdmissionBlock(kind, f"a pool transition holds {lock} (pid {owner or 'not written yet'}, {_span(held)})")
+    if state == "orphaned":
+        return AdmissionBlock("orphaned", f"the pool transition lock {lock} was left by pid {owner}, which is dead. "
+                                          f"Repair it once no VM runs: `{tartci} pool off`, "
+                                          f"`{tartci} pool repair-lock`, `{tartci} pool on`")
+    return AdmissionBlock("invalid", f"the pool transition lock {lock} shows no owner ({state}), so `pool repair-lock` "
+                                     "refuses it: see docs/gotchas.md, \"The owner pool runs but starts no jobs\"")
+
+
+def recover_pool_lock() -> Optional[str]:
+    """Remove the pool-transition lock if a crash of the host left it: the pid it named, else None."""
+    return pool_lock.recover_earlier_boot(pool_lock.default_path(), pool_lock.boot_session())
 
 
 # ------------------------------------------------------------------------ children
@@ -2367,7 +2416,12 @@ class Dispatcher:
         # 0.0 waits for a freed slot or reopened admission, a time is a (repo, lane) backoff's end
         self._backlog: Dict[str, float] = {}
         self._capacity_freed = False
-        self._admission_recheck_at = 0.0
+        self._admission_checked_at = 0.0
+        # Attributes, so that tests never read or repair this host's own pool.
+        self.why_closed: Callable[[], Optional[AdmissionBlock]] = lambda: admission_block(tartci_root)
+        self.recover_lock: Callable[[], Optional[str]] = recover_pool_lock
+        self.admission_block: Optional[AdmissionBlock] = None  # why nothing starts, as `status` shows it
+        self._logged_block = ""  # the kind last logged
         # repository -> not-before time of a rescan after its scan failed (a hint, catch-up or backlog
         # scan that errored is never dropped), and how many scans of it failed in a row
         self._retry: Dict[str, float] = {}
@@ -2832,18 +2886,35 @@ class Dispatcher:
         """Backlog repositories worth a rescan now: after a child exited (a slot may be free) or
         admission reopened, all of them that are not waiting out a backoff or a failed scan's
         retry; and those whose backoff or retry just ended."""
+        closed = bool(self._backlog) and self.sched.admission_closed
+        reopened = False
+        interval = ADMISSION_RECHECK_SECONDS if closed or self.admission_block else ADMISSION_IDLE_CHECK_SECONDS
+        if now - self._admission_checked_at >= interval:
+            reopened = self._check_admission()  # a local check, no GitHub call
         if not self._backlog:
             self._capacity_freed = False
             return set()
         due = {full for full, until in self._backlog.items() if 0.0 < until <= now}
-        freed = self._capacity_freed and self.sched.has_room()
-        if not freed and self.sched.admission_closed and now >= self._admission_recheck_at:
-            self._admission_recheck_at = now + ADMISSION_RECHECK_SECONDS  # a local check, no GitHub call
-            freed = bool(self.sched.admission())
-        if freed:
+        if (self._capacity_freed and self.sched.has_room()) or (closed and reopened):
             due |= {full for full, until in self._backlog.items() if until <= now}
         self._capacity_freed = False
         return due
+
+    def _check_admission(self) -> bool:
+        """Read tartci's admission and, while it is closed, record why for `status`. A new reason
+        is logged once, except a running transition: every JIT mint holds the lock for seconds."""
+        self._admission_checked_at = self.clock()
+        is_open = bool(self.sched.admission())
+        block = None if is_open else self.why_closed()
+        self.admission_block = block
+        if block is None:
+            if self._logged_block:
+                log_line("tartci's admission is open again")
+            self._logged_block = ""
+        elif block.kind not in ("owned", self._logged_block):
+            log_line(f"NOT STARTING JOBS: {block.detail}")
+            self._logged_block = block.kind
+        return is_open
 
     def _prune_unserved(self) -> None:
         """Forget what would rescan a repository that is no longer served (a scan selects only
@@ -3207,8 +3278,8 @@ class Dispatcher:
         self.reaper.start(served, {c.repo for c in self.sched.children.values()})
 
     def startup(self) -> None:
-        """Before serving: adopt live children of a previous process, then remove what
-        crashed ones left behind. Neither may stop the dispatcher from starting."""
+        """Before serving: adopt live children of a previous process, then remove what crashed
+        ones, or a crashed host, left behind. None of it may stop the dispatcher from starting."""
         try:
             self.sched.adopt(alive=self.adopt_alive, log=log_line)
         except Exception as error:
@@ -3221,6 +3292,17 @@ class Dispatcher:
             self.last_prune = self.clock()
         except Exception as error:
             self._tick_error("reaping leftovers", error)
+        # Once is enough: only a reboot turns a lock into one of an earlier boot.
+        try:
+            owner = self.recover_lock()
+            if owner is not None:
+                log_line(f"removed the pool transition lock that pid {owner} held when the host went down")
+        except Exception as error:
+            self._tick_error("recovering the pool transition lock", error)
+        try:
+            self._check_admission()
+        except Exception as error:
+            self._tick_error("reading tartci's admission", error)
 
     def stop_push(self) -> None:
         """Stop every forwarder (and the receiver): their hooks go with them. Never raises."""
@@ -3277,7 +3359,9 @@ class Dispatcher:
                        "last_reload": self.last_reload},
             "max_jobs": self.cfg.max_jobs, "macos_cap": self.sched.macos_cap,
             "vm_size": self.cfg.vm_size_view(),
-            "admitting": not self.sched.stopping, "tick_errors": self.tick_errors,
+            "admitting": not self.sched.stopping and self.admission_block is None,
+            "admission_blocked": dataclasses.asdict(self.admission_block) if self.admission_block else None,
+            "tick_errors": self.tick_errors,
             "children": [{"name": c.name, "lane": c.lane.label, "repo": c.repo, "pid": c.proc.pid,
                           "phase": c.phase, "assigned": c.assigned_at is not None, "adopted": c.adopted,
                           "age_s": int(self.clock() - c.started_at)} for c in self.sched.children.values()],
@@ -3589,7 +3673,7 @@ def lines_for_discovery(disc: Any, now: float, emit: Callable[[str], None]) -> N
         if row.get("last_error"):
             emit(f"      last error: {mask(row['last_error'])}")
     if disc.get("backlog"):
-        emit("    backlog (queued, waiting for capacity): " + ", ".join(disc["backlog"]))
+        emit("    backlog (queued, not started yet): " + ", ".join(disc["backlog"]))
     if disc.get("retry"):
         emit("    rescan pending after a failed scan: " + ", ".join(disc["retry"]))
 
@@ -3622,6 +3706,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         emit(line)
     emit(f"owners dispatcher: {'running' if alive else 'NOT running'} pid={snap.get('pid')} commit={snap.get('commit')}")
     emit(f"  admitting={snap.get('admitting')} max_jobs={snap.get('max_jobs')} macos_cap={snap.get('macos_cap')}")
+    blocked = snap.get("admission_blocked")
+    if alive and isinstance(blocked, dict):  # absent from a snapshot written before it was recorded
+        label = "waiting" if blocked.get("kind") == "owned" else "NOT STARTING JOBS"
+        emit(f"  {label}: {blocked.get('detail')}")
     config = snap.get("config")
     if isinstance(config, dict):  # absent from a snapshot written before `reload` existed
         emit(f"  config: {config.get('path') or '-'}, read {_span(time.time() - float(config.get('loaded_at') or 0))} ago")

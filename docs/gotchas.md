@@ -1183,6 +1183,33 @@ not permission to force-remove a worktree.
   the lane's `queue-scan.<hash>.json` `negative` map lists only runs that scan
   evaluated; the merge-group run's id is absent while its job sits `queued`.
 
+## The owner pool runs but starts no jobs (2026-12-22)
+
+**Symptom:** `tartci owners status` shows `running`, queued jobs and
+`children: 0`, and a `NOT STARTING JOBS:` line with the reason.
+
+**Cause:** tartci's admission is closed: the pool is off or draining, or
+`~/.config/tartci/pool-transition.lock` exists. A process that dies without
+running its exit trap (SIGKILL, kernel panic, power loss) leaves that lock
+behind. On 2026-12-22 a kernel panic did, and the pool sat idle for a day
+because neither the log nor `status` said why.
+
+**Fix:** follow the line.
+
+- *Orphaned lock:* run the `pool off`, `pool repair-lock`, `pool on` commands
+  it prints; `repair-lock` refuses while a VM or a job runs. They name the
+  dispatcher's own export: an older checkout deletes the pid of a lock a newer
+  one took, then fails, and leaves the next case. After a host crash the
+  dispatcher removes the lock itself when it starts, provided the lock
+  recorded its boot session.
+- *Lock that names no owner:* its holder died before writing its pid (or an
+  older `repair-lock` removed it), and `repair-lock` refuses it. Run
+  `pool off`, check that no `tartci pool` or `fleet-macos install` command is
+  running, look inside the directory, move it aside, then run `pool on`.
+- *Lock held for more than 10 minutes:* check what the named pid is. After a
+  crash of a version that recorded no boot session, an unrelated process can
+  have the dead owner's pid.
+
 ## The owner-pool LaunchAgent boots VMs it cannot reach (2026-11-22)
 
 - **`tartci owners install` loads fine and the dispatcher polls, but every child ends

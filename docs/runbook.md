@@ -4650,6 +4650,11 @@ lanes change.
   busy state is unreadable): wait for the job, or use `pool drain`, and re-run
   it. Reach for `pool off --force` (or `--now`) only when killing that job is
   intended; `pool off --plan` names the lane and process first.
+  On a host with the owner pool, a crash or power loss normally needs none of
+  this: the lock records the boot it was taken in, and `tartci owners run`
+  removes one from an earlier boot when it starts. An orphan of the current
+  boot, or one without that record (taken by an older tartci), still needs the
+  repair; `tartci owners status` names it.
 - **Who changed the pool.** Every `tartci pool on|off|drain|undrain`, and
   every `tartci launchd reload` except `--dry-run`, appends one JSON line to
   `~/Library/Logs/tartci/manual-changes.log`. A refused attempt is recorded
@@ -4678,7 +4683,7 @@ lanes change.
   port or VM lease and before cloning or booting. The existing serialized check
   immediately before JIT mint remains authoritative for a lock created after
   that early observation; the early check only suppresses known-doomed
-  boot/discard churn and never reclaims a lock automatically.
+  boot/discard churn and never reclaims a lock.
 
 Drain is deliberately not a second scheduler. New jobs keep their existing
 shared GitHub labels, so GitHub may assign them to another eligible host (for

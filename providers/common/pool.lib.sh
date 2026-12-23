@@ -331,19 +331,32 @@ tartci_pool_persistent_hold_ready() {
   [ -f "$f" ] && [ "$(tr -d '[:space:]' < "$f" 2>/dev/null)" = held-idle ]
 }
 
+# This boot's id, so that a lock left by a host crash can later be told from one
+# whose owner may still live. scripts/pool_lock.py compares it and must read the
+# same source.
+tartci_pool_boot_session() {
+  cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null
+}
+
 # shellcheck disable=SC2120
 tartci_pool_lock_acquire() {
-  local lock="${1:-$TARTCI_POOL_TRANSITION_LOCK}" attempt=0
+  local lock="${1:-$TARTCI_POOL_TRANSITION_LOCK}" attempt=0 boot
   mkdir -p "$(dirname "$lock")"
+  boot="$(tartci_pool_boot_session || true)"
   while [ "$attempt" -lt 100 ]; do
     attempt=$((attempt + 1))
     if mkdir "$lock" 2>/dev/null; then
+      # The pid first: until it is there, the exit trap cannot release the lock.
       printf '%s\n' "$$" > "$lock/pid"
+      # A symlink, because its text is created with it: a crash leaves no empty record.
+      [ -z "$boot" ] || ln -s "$boot" "$lock/boot" 2>/dev/null || true
       return 0
     fi
     # Never reclaim in-band: deleting a stale-looking path has an unavoidable
     # TOCTOU with a new owner. Normal traps release this lock; a SIGKILL orphan
-    # is fail-closed and surfaced for explicit idle-proven repair.
+    # is fail-closed and surfaced for explicit idle-proven repair. Only a lock
+    # of an earlier boot is removed without one, by the owners dispatcher at
+    # its start (scripts/pool_lock.py).
     sleep 0.1
   done
   return 1
@@ -353,7 +366,7 @@ tartci_pool_lock_acquire() {
 tartci_pool_lock_release() {
   local lock="${1:-$TARTCI_POOL_TRANSITION_LOCK}"
   [ "$(cat "$lock/pid" 2>/dev/null || true)" = "$$" ] || return 0
-  rm -f "$lock/pid" 2>/dev/null || true
+  rm -f "$lock/pid" "$lock/boot" 2>/dev/null || true
   rmdir "$lock" 2>/dev/null || true
 }
 
