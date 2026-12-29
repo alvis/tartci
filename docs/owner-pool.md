@@ -852,11 +852,12 @@ Kotlin, Go, Rust (rustup, stable, rustfmt, clippy), Ruby, PHP with Composer,
 Perl, .NET 10, PowerShell, vcpkg, nvm, ansible-core, yamllint, PostgreSQL and
 MySQL (root/root), Apache and nginx (installed, services disabled, as on
 GitHub), Firefox with geckodriver, and Node.js LTS with npm, npx, Yarn
-classic and `gh`. On `linux-x64` these tools are arm64 and run natively; x64
-binaries a job downloads (setup-* actions, pnpm's standalone binary) run
-under Rosetta with the amd64 runtime libraries (libatomic, libssl, libcurl,
-libffi, libicu, zlib, ...), and the x64 runner's containers default to
-`linux/amd64`.
+classic and `gh`. Beyond GitHub's list, it has the headers node-canvas
+compiles against (cairo, pango, pixman, libjpeg, giflib, librsvg). On
+`linux-x64` these tools are arm64 and run natively; x64 binaries a job
+downloads (setup-* actions, pnpm's standalone binary) run under Rosetta with
+the amd64 runtime libraries (libatomic, libssl, libcurl, libffi, libicu, zlib,
+...), and the x64 runner's containers default to `linux/amd64`.
 
 **`owners-macos`** is Cirrus's Xcode image (Xcode with its Command Line
 Tools, Homebrew, Node 24 and many of GitHub's formulae), plus from Homebrew

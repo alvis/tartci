@@ -29,6 +29,8 @@
 #     Google Chrome/ChromeDriver, Microsoft Edge, Chromium (snap-only on noble), Selenium server,
 #     Android SDK/NDK, Haskell, Swift, Homebrew, CodeQL bundle, extra .NET SDKs, the hosted tool
 #     caches. See docs/owner-pool.md "Golden toolset".
+#   - beyond GitHub's image: the headers node-canvas compiles against (cairo, pango, pixman,
+#     libjpeg, giflib, librsvg).
 #   - the runner environment GitHub's image sets (/etc/environment and each runner's .env):
 #     ImageOS, RUNNER_TOOL_CACHE=AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache (admin-writable, so
 #     setup-* actions cache there), JAVA_HOME and JAVA_HOME_<v>_X64 (and _ARM64), and the PATH
@@ -396,6 +398,11 @@ sudo install -m 0755 "$TOOLS/$BAZELISK_FILE" /usr/local/bin/bazelisk
 sudo ln -sf bazelisk /usr/local/bin/bazel
 sudo git lfs install --system >/dev/null
 
+# --- headers for node-canvas ------------------------------------------------------
+# GitHub's image lacks these too. A job that compiles canvas from source otherwise installs them itself.
+apt_install \
+  libpixman-1-dev libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev
+
 # --- languages and runtimes ------------------------------------------------------
 apt_install \
   ruby-full perl \
@@ -681,6 +688,9 @@ done
 for tool in 7z bazel bazelisk docker-credential-ecr-login xvfb-run; do
   check command -v "$tool" >/dev/null
 done
+# node-canvas asks pkg-config for these; giflib ships no .pc file, so its header is checked.
+check pkg-config --exists pixman-1 cairo pangocairo libjpeg librsvg-2.0
+check test -f /usr/include/gif_lib.h
 for v in 11 17 21 25; do
   jh="JAVA_HOME_${v}_X64"
   check test -x "${!jh}/bin/java"
